@@ -1,0 +1,22 @@
+fastapi==0.109.0
+uvicorn[standard]==0.27.0
+sqlalchemy==2.0.25
+pydantic==2.5.3
+pydantic-settings==2.1.0
+playwright==1.41.0
+apscheduler==3.10.4
+httpx==0.26.0
+pyyaml==6.0.1
+ddddocr==1.5.5
+paddleocr==2.7.0.3
+# PaddleOCR 需要 PaddlePaddle 运行时（Windows 默认安装 CPU 版）。
+# 说明：此处固定到 PyPI 当前可用且相对稳定的 2.6.x，避免 3.x 的潜在破坏性变更。
+paddlepaddle==2.6.2
+# PaddleOCR 在初始化/部分流程中会用到 imgaug（部分版本不会作为强依赖自动安装），这里显式固定。
+imgaug==0.4.0
+lmdb==1.5.1
+# PaddleOCR 及其依赖尚未完全兼容 NumPy 2.x（np.sctypes 已移除），固定到 1.26.x。
+numpy==1.26.4
+# PaddleOCR 2.7.0.3 在 Windows 下对 OpenCV 有版本上限要求，显式固定，避免被解析到不兼容版本。
+opencv-python==4.6.0.66
+opencv-contrib-python==4.6.0.66

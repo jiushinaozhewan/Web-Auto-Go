@@ -1,0 +1,32 @@
+strategies:
+  - id: manual-review
+    name: "Manual Review"
+    description: "需要人工输入的兜底策略"
+    enabled: true
+    module: app.services.captcha.strategies.manual:ManualCaptchaStrategy
+    supported_types:
+      - text
+      - arithmetic
+      - click
+      - slider
+    options: {}
+  - id: dddocr-text
+    name: "DddOCR 文本识别"
+    description: "适用于常见 4~6 位字符验证码"
+    enabled: true
+    module: app.services.captcha.strategies.dddocr_text:DddocrTextStrategy
+    supported_types:
+      - text
+    options: {}
+  - id: paddle-general
+    name: "PaddleOCR 通用识别"
+    description: "复杂文本验证码或通用 OCR"
+    enabled: true
+    module: app.services.captcha.strategies.paddle_general:PaddleOCRStrategy
+    supported_types:
+      - text
+      - arithmetic
+    options:
+      use_gpu: false
+      use_angle_cls: true
+      lang: ch

@@ -1,0 +1,91 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+backend/venv/
+backend/.venv*/
+
+# Node / frontend
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/
+.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Tauri / Rust build output
+target/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/
+
+# Backend build output
+backend/build/
+backend/dist/
+*.spec
+
+# Local databases and runtime data
+*.db
+*.sqlite
+*.sqlite3
+auto_login.db
+backend/auto_login.db
+
+# Runtime artifacts, traces, downloads, screenshots
+artifacts/
+backend/artifacts/
+backend/artifacts/auth-state/
+*.storage-state.json
+*.session-storage.json
+*.auth-meta.json
+downloads/
+screenshots/
+backend/screenshots/
+*.trace.zip
+trace.zip
+*.har
+*.webm
+*.log
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+secrets.*
+credentials.*
+
+# Local AI/runtime metadata
+.claude/
+.agents/
+.meta-kim/
+.serena/
+.codex/
+docs/superpowers/
+
+# Temporary analysis/output
+temp/
+tmp/
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,22 @@
+{
+  "name": "auto-login-v2-workspace",
+  "private": true,
+  "packageManager": "npm@10.9.3",
+  "scripts": {
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build:frontend": "npm --prefix frontend run build",
+    "dev:backend": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"$env:UVICORN_PORT='8010'; & 'backend\\\\start.ps1'\"",
+    "lint": "npm --prefix frontend run lint",
+    "format": "npm --prefix frontend run format",
+    "test": "npm --prefix frontend run test",
+    "build": "npm --prefix frontend run build",
+    "check:scripts": "node scripts/check-root-scripts.cjs",
+    "check:frontend-entry": "node scripts/check-frontend-entry.cjs",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  }
+}

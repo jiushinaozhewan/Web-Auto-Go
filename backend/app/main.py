@@ -1,0 +1,94 @@
+import sys
+import asyncio
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from contextlib import asynccontextmanager
+from app.core.config import settings
+from app.core.database import engine, Base, ensure_sqlite_schema
+from app.api import sites, templates, captcha
+from app.tasks.scheduler import scheduler
+import os
+from fastapi import Depends
+from app.core.security import verify_api_key, warn_insecure_settings
+from app.core.http import install_http_layer
+from app.services.captcha import bootstrap_captcha_strategies
+
+# Windows 下如果误用了 SelectorEventLoop，会导致 asyncio.create_subprocess_exec 抛 NotImplementedError，
+# Playwright 无法启动驱动进程。这里强制使用 ProactorEventLoopPolicy（需在事件循环创建前设置）。
+if sys.platform.startswith("win"):
+    try:
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+    except Exception:
+        pass
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # 启动时
+    Base.metadata.create_all(bind=engine)
+    try:
+        ensure_sqlite_schema()
+    except Exception:
+        pass
+    os.makedirs(settings.ARTIFACTS_DIR, exist_ok=True)
+    try:
+        warn_insecure_settings()
+    except Exception:
+        pass
+    try:
+        bootstrap_captcha_strategies()
+    except Exception:
+        pass
+    scheduler.start()
+    yield
+    # 关闭时
+    scheduler.stop()
+
+app = FastAPI(
+    title=settings.PROJECT_NAME,
+    version=settings.VERSION,
+    lifespan=lifespan
+)
+
+# 基础 HTTP 能力：request_id + 统一异常结构（向后兼容）
+install_http_layer(app)
+
+# CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.BACKEND_CORS_ORIGINS,
+    allow_origin_regex=settings.BACKEND_CORS_ORIGIN_REGEX,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# 路由
+app.include_router(
+    sites.router,
+    prefix=f"{settings.API_PREFIX}/sites",
+    tags=["sites"],
+    dependencies=[Depends(verify_api_key)],
+)
+app.include_router(
+    templates.router,
+    prefix=f"{settings.API_PREFIX}/templates",
+    tags=["templates"],
+    dependencies=[Depends(verify_api_key)],
+)
+app.include_router(
+    captcha.router,
+    prefix=f"{settings.API_PREFIX}/captcha",
+    tags=["captcha"],
+)
+
+@app.get("/")
+def root():
+    return {
+        "name": settings.PROJECT_NAME,
+        "version": settings.VERSION,
+        "status": "running"
+    }
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
