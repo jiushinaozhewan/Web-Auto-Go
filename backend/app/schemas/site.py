@@ -60,6 +60,7 @@ class SiteResponse(SiteBase):
     created_at: datetime
     updated_at: Optional[datetime] = None
     has_credentials: bool = False
+    auth_state_status: Optional[Dict[str, Any]] = None
 
     class Config:
         from_attributes = True

@@ -29,6 +29,25 @@ import { detectAuthCapability, formatAuthMethod } from '@/lib/auth-capability-de
 import { probeAuthCapabilities } from '@/lib/auth-capability-probe';
 import type { AuthProbeEvidence } from '@/lib/auth-capability-detector';
 
+function describeAuthStateStatus(site?: Site | null): string | null {
+  if (!site?.keep_logged_in) return null;
+
+  const status = site.auth_state_status;
+  if (status?.has_state) return '当前登录态已验证可复用。';
+
+  const state = status?.state_status || 'missing';
+  if (state === 'failed') {
+    return status?.warnings?.[0] || status?.evidence?.[0] || '当前登录态已失效，需要重新登录验证。';
+  }
+  if (state === 'unverified') {
+    return status?.evidence?.[0] || '检测到登录态信号，但尚未通过复用验证。';
+  }
+  if (state === 'unsupported') {
+    return status?.warnings?.[0] || status?.evidence?.[0] || '该站点未产生可复用登录态。';
+  }
+  return status?.warnings?.[0] || status?.evidence?.[0] || '尚未保存可复用登录态。';
+}
+
 const scheduleIntervalSchema = z.preprocess(
   (value) => (value === '' || value === null ? undefined : value),
   z.coerce.number().int('请输入整数分钟').min(1, '最少 1 分钟').max(1440, '最多 1440 分钟').optional(),
@@ -215,6 +234,7 @@ export function SiteFormDialog({ open, site, onOpenChange, onSubmit }: SiteFormD
       watchedUsername,
     ],
   );
+  const authStateDescription = describeAuthStateStatus(site);
 
   const onFormSubmit = async (data: SiteFormData) => {
     try {
@@ -307,9 +327,14 @@ export function SiteFormDialog({ open, site, onOpenChange, onSubmit }: SiteFormD
                   ? `${detectedAuth.reason} 真实探测暂不可用，已使用本地判断。`
                   : detectedAuth.reason}
               {detectedAuth.method === 'storage_state'
-                ? ' Storage State 表示保持登录方案，不会保存或显示账号密码。'
+                ? ' Storage State 只是保持登录方案，必须经过验证后才表示登录态可复用。'
                 : null}
             </p>
+            {authStateDescription && (
+              <p className="text-xs text-muted-foreground">
+                当前登录态状态：{authStateDescription}
+              </p>
+            )}
             {errors.login_method && (
               <p className="text-sm text-destructive">{errors.login_method.message}</p>
             )}

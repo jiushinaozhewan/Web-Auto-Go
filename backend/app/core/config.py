@@ -10,8 +10,8 @@ class Settings(BaseSettings):
     # Database
     DATABASE_URL: str = "sqlite:///./auto_login.db"
 
-    # JWT
-    SECRET_KEY: str = "your-secret-key-change-in-production"
+    # 可选：保留给未来 JWT 或历史凭证兼容场景。不要在公开源码中提供弱默认值。
+    SECRET_KEY: Optional[str] = None
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
 

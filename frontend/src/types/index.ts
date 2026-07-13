@@ -79,12 +79,32 @@ export interface Site {
   schedule_date?: string | null;
   credentials: Record<string, any>;
   has_credentials?: boolean;
+  auth_state_status?: {
+    has_state?: boolean;
+    has_state_file?: boolean;
+    has_auth_signal?: boolean;
+    state_status?:
+      | 'verified'
+      | 'failed'
+      | 'unverified'
+      | 'unsupported'
+      | 'missing'
+      | string;
+    verification_checked_at?: string;
+    method?: string;
+    confidence?: 'high' | 'medium' | 'low' | string;
+    warnings?: string[];
+    evidence?: string[];
+    summary?: Record<string, any>;
+  };
   actions: Action[];
   loop_count?: number;  // 动作循环次数
   action_interval_ms?: number; // 动作执行间隔（毫秒）
   created_at?: string;
   updated_at?: string;
 }
+
+export type AuthStateStatus = NonNullable<Site['auth_state_status']>;
 
 export interface SiteScriptExport {
   type: 'auto-login-v2.site-script';

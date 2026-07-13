@@ -13,6 +13,7 @@ import os
 from datetime import datetime
 
 logger = logging.getLogger(__name__)
+SCHEDULE_MISFIRE_GRACE_SECONDS = 60 * 60
 
 
 def _parse_schedule_time(schedule_time: str | None) -> tuple[int, int]:
@@ -98,7 +99,10 @@ class TaskScheduler:
             trigger,
             args=[site.id],
             id=f"site_{site.id}",
-            replace_existing=True
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=SCHEDULE_MISFIRE_GRACE_SECONDS,
         )
 
         logger.info(f"Added task for site {site.name}: {getattr(site, 'schedule_type', None) or 'daily'} {site.schedule_time}")

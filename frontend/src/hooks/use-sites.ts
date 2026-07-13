@@ -6,7 +6,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import apiClient from '@/lib/api-client';
 import { queryKeys } from '@/lib/query-client';
-import type { Site, SiteScriptExport } from '@/types';
+import type { AuthStateStatus, Site, SiteScriptExport } from '@/types';
 
 // ============================================================================
 // Types
@@ -159,6 +159,26 @@ export function useToggleSite() {
       // 切换成功后，使相关缓存失效
       queryClient.invalidateQueries({ queryKey: queryKeys.sites.all });
       queryClient.invalidateQueries({ queryKey: queryKeys.sites.detail(id) });
+    },
+  });
+}
+
+/**
+ * 真实复验站点登录态
+ */
+export function useVerifySiteAuthState() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async ({ id, checkUrl }: { id: number; checkUrl?: string }) => {
+      const response = await apiClient.post<AuthStateStatus>(`/sites/${id}/auth-state/verify`, {
+        check_url: checkUrl,
+      });
+      return response.data;
+    },
+    onSuccess: (_, variables) => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.sites.all });
+      queryClient.invalidateQueries({ queryKey: queryKeys.sites.detail(variables.id) });
     },
   });
 }

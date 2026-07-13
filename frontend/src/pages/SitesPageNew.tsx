@@ -11,6 +11,7 @@ import {
   Plus,
   Play,
   Power,
+  RefreshCw,
   Settings,
   Trash2,
   Upload,
@@ -36,6 +37,7 @@ import {
   useUpdateSite,
   useImportSiteScript,
   useExportSiteScript,
+  useVerifySiteAuthState,
 } from '@/hooks/use-sites';
 import { useExecuteSite, useExecuteStream } from '@/hooks/use-execution';
 import { SiteFormDialog } from '@/components/features/sites/SiteFormDialog';
@@ -45,7 +47,7 @@ import { cn } from '@/lib/utils';
 import apiClient from '@/lib/api-client';
 import { formatAuthMethod } from '@/lib/auth-capability-detector';
 import { toast } from 'sonner';
-import type { Site, SiteScriptExport } from '@/types';
+import type { AuthStateStatus, Site, SiteScriptExport } from '@/types';
 
 interface TestExecutionLogDialogProps {
   open: boolean;
@@ -54,31 +56,53 @@ interface TestExecutionLogDialogProps {
   onOpenChange: (open: boolean) => void;
 }
 
-interface AuthStateStatusResponse {
-  has_state: boolean;
-  method?: string;
-  confidence?: 'high' | 'medium' | 'low';
-  evidence?: string[];
-  warnings?: string[];
-  summary?: {
-    has_state?: boolean;
-    has_auth_signal?: boolean;
-    cookie_count?: number;
-    matching_cookie_count?: number;
-    origin_count?: number;
-    local_storage_count?: number;
-    auth_like_local_storage_count?: number;
-    session_storage_origin_count?: number;
-    session_storage_count?: number;
-    auth_like_session_storage_count?: number;
-    verification_status?: 'verified' | 'failed' | 'unknown' | string;
-    verification_reason?: string;
-    verification_has_reusable_auth?: boolean;
-    profile?: {
-      strategy?: string;
-      requires_session_storage?: boolean;
-      observed_origin_count?: number;
+function getAuthStateDisplay(site: Site) {
+  if (!site.keep_logged_in) {
+    return {
+      label: '未启用保持登录',
+      className: 'bg-muted text-muted-foreground',
+      title: '该站点未勾选保持登录。',
     };
+  }
+
+  const status = site.auth_state_status;
+  const state = status?.state_status || 'missing';
+  if (status?.has_state) {
+    return {
+      label: '登录态有效',
+      className: 'bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300',
+      title: status.evidence?.[0] || '已通过登录态复用验证。',
+    };
+  }
+
+  if (state === 'failed') {
+    return {
+      label: '登录态失效',
+      className: 'bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300',
+      title: status?.warnings?.[0] || status?.evidence?.[0] || '已保存的登录态复用失败。',
+    };
+  }
+
+  if (state === 'unverified') {
+    return {
+      label: '登录态未验证',
+      className: 'bg-yellow-100 text-yellow-800 dark:bg-yellow-950 dark:text-yellow-300',
+      title: status?.evidence?.[0] || '检测到登录态信号，但尚未通过复用验证。',
+    };
+  }
+
+  if (state === 'unsupported') {
+    return {
+      label: '未保存登录态',
+      className: 'bg-orange-100 text-orange-800 dark:bg-orange-950 dark:text-orange-300',
+      title: status?.warnings?.[0] || status?.evidence?.[0] || '该站点未产生可复用登录态。',
+    };
+  }
+
+  return {
+    label: '未保存登录态',
+    className: 'bg-muted text-muted-foreground',
+    title: status?.warnings?.[0] || status?.evidence?.[0] || '未检测到可复用登录态。',
   };
 }
 
@@ -205,7 +229,9 @@ export function SitesPageNew() {
   const updateSite = useUpdateSite();
   const importSiteScript = useImportSiteScript();
   const exportSiteScript = useExportSiteScript();
+  const verifySiteAuthState = useVerifySiteAuthState();
   const [executingId, setExecutingId] = useState<number | null>(null);
+  const [verifyingAuthSiteId, setVerifyingAuthSiteId] = useState<number | null>(null);
   const [selectedExportSiteId, setSelectedExportSiteId] = useState<number | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingSite, setEditingSite] = useState<Site | null>(null);
@@ -362,10 +388,10 @@ export function SitesPageNew() {
     siteId: number,
     attempts = 8,
     delayMs = 750,
-  ): Promise<AuthStateStatusResponse | null> => {
-    let lastStatus: AuthStateStatusResponse | null = null;
+  ): Promise<AuthStateStatus | null> => {
+    let lastStatus: AuthStateStatus | null = null;
     for (let index = 0; index < attempts; index += 1) {
-      const response = await apiClient.get<AuthStateStatusResponse>(
+      const response = await apiClient.get<AuthStateStatus>(
         `/sites/${siteId}/auth-state/status`,
       );
       lastStatus = response.data;
@@ -403,6 +429,29 @@ export function SitesPageNew() {
     } catch (error: any) {
       const detail = error?.response?.data?.detail;
       toast.error(detail || '无法确认登录态，已保留当前设置');
+    }
+  };
+
+  const handleVerifyAuthState = async (site: Site) => {
+    if (!site.id || !site.keep_logged_in) return;
+
+    setVerifyingAuthSiteId(site.id);
+    try {
+      const status = await verifySiteAuthState.mutateAsync({ id: site.id });
+      if (status.has_state) {
+        toast.success('登录态验证通过');
+      } else if (status.state_status === 'failed') {
+        toast.error(status.warnings?.[0] || status.evidence?.[0] || '登录态已失效');
+      } else if (status.state_status === 'unverified') {
+        toast.message(status.evidence?.[0] || '登录态尚未完成验证');
+      } else {
+        toast.message(status.warnings?.[0] || status.evidence?.[0] || '未检测到可复用登录态');
+      }
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail;
+      toast.error(detail || '登录态验证失败');
+    } finally {
+      setVerifyingAuthSiteId(null);
     }
   };
 
@@ -544,6 +593,38 @@ export function SitesPageNew() {
                       <Globe className="h-3 w-3" />
                       {formatAuthMethod(site.login_method)}
                     </span>
+                    {site.keep_logged_in && (
+                      <span className="inline-flex items-center gap-1">
+                        <span
+                          className={cn(
+                            'inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium',
+                            getAuthStateDisplay(site).className,
+                          )}
+                          title={getAuthStateDisplay(site).title}
+                        >
+                          {getAuthStateDisplay(site).label}
+                        </span>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-6 w-6"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            handleVerifyAuthState(site);
+                          }}
+                          disabled={verifyingAuthSiteId === site.id}
+                          title="验证登录态"
+                        >
+                          <RefreshCw
+                            className={cn(
+                              'h-3 w-3',
+                              verifyingAuthSiteId === site.id && 'animate-spin',
+                            )}
+                          />
+                        </Button>
+                      </span>
+                    )}
                     <span className="inline-flex items-center gap-1">
                       <Clock className="h-3 w-3" />
                       {formatScheduleLabel(site)}

@@ -1,5 +1,6 @@
 import sys
 import asyncio
+import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
@@ -13,13 +14,15 @@ from app.core.security import verify_api_key, warn_insecure_settings
 from app.core.http import install_http_layer
 from app.services.captcha import bootstrap_captcha_strategies
 
+logger = logging.getLogger(__name__)
+
 # Windows 下如果误用了 SelectorEventLoop，会导致 asyncio.create_subprocess_exec 抛 NotImplementedError，
 # Playwright 无法启动驱动进程。这里强制使用 ProactorEventLoopPolicy（需在事件循环创建前设置）。
 if sys.platform.startswith("win"):
     try:
         asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
     except Exception:
-        pass
+        logger.exception("设置 Windows ProactorEventLoopPolicy 失败，Playwright 子进程可能无法启动。")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -28,16 +31,16 @@ async def lifespan(app: FastAPI):
     try:
         ensure_sqlite_schema()
     except Exception:
-        pass
+        logger.exception("SQLite schema 兼容迁移失败，部分旧数据库字段可能不可用。")
     os.makedirs(settings.ARTIFACTS_DIR, exist_ok=True)
     try:
         warn_insecure_settings()
     except Exception:
-        pass
+        logger.exception("安全配置检查失败。")
     try:
         bootstrap_captcha_strategies()
     except Exception:
-        pass
+        logger.exception("验证码策略加载失败，验证码相关能力可能不可用。")
     scheduler.start()
     yield
     # 关闭时

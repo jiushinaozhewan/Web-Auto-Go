@@ -14,7 +14,12 @@ from app.schemas.site import (
     SiteScriptImportRequest,
     SiteUpdate,
 )
-from app.core.executor import ActionExecutor, format_exception
+from app.core.executor import (
+    ActionExecutor,
+    format_exception,
+    persistent_auth_state_summary,
+    verify_persistent_auth_state_for_site,
+)
 from app.tasks.scheduler import scheduler
 from app.core.config import settings
 from app.core.credentials_crypto import (
@@ -39,6 +44,11 @@ class AuthCapabilityProbeRequest(BaseModel):
     url: str
     keep_logged_in: bool = True
 
+
+class AuthStateVerifyRequest(BaseModel):
+    check_url: str | None = None
+
+
 def _ensure_credentials_encrypted(db: Session, site: Site) -> bool:
     """兼容历史明文/旧密钥：读取时就地用当前密钥加密落库。"""
     try:
@@ -55,6 +65,12 @@ def _site_to_response(site: Site) -> dict:
     credentials = decrypt_credentials(site.credentials)
     data["has_credentials"] = bool(credentials)
     data["credentials"] = {}
+    if bool(getattr(site, "keep_logged_in", False)) and getattr(site, "id", None):
+        data["auth_state_status"] = _auth_state_status_payload(
+            persistent_auth_state_summary(site.id, expected_url=site.url)
+        )
+    else:
+        data["auth_state_status"] = _auth_state_status_payload(False)
     return data
 
 
@@ -187,27 +203,57 @@ def _auth_state_status_payload(summary: dict | bool) -> dict:
             "warnings": [],
         }
 
+    has_state_file = bool(summary.get("has_state"))
     has_auth_signal = bool(summary.get("has_auth_signal"))
     verification_status = str(summary.get("verification_status") or "unknown").lower()
+    verification_has_reusable_auth = bool(summary.get("verification_has_reusable_auth"))
+    verification_checked_at = str(summary.get("verification_checked_at") or "")
     warnings = list(summary.get("warnings") or [])
-    if has_auth_signal and verification_status != "failed":
+
+    if (
+        has_state_file
+        and has_auth_signal
+        and verification_status == "verified"
+        and verification_has_reusable_auth
+    ):
         return {
             "has_state": True,
+            "has_state_file": has_state_file,
+            "has_auth_signal": has_auth_signal,
+            "state_status": "verified",
+            "verification_checked_at": verification_checked_at,
             "method": "storage_state",
             "confidence": "high",
             "summary": summary,
             "warnings": warnings,
-            "evidence": ["已检测到可复用登录态，认证方式确认为 Storage State。"],
+            "evidence": ["已验证可复用登录态，认证方式确认为 Storage State。"],
         }
+
     if verification_status == "failed":
         warnings = warnings + [str(summary.get("verification_reason") or "复用后未通过验证。")]
+        state_status = "failed"
+        evidence = warnings or ["已保存的登录态复用失败，需要重新登录验证。"]
+    elif has_state_file and has_auth_signal:
+        state_status = "unverified"
+        evidence = ["检测到登录态信号，但尚未通过复用验证。"]
+    elif has_state_file:
+        state_status = "unsupported"
+        evidence = warnings or ["Storage State 存在，但未检测到可复用登录态信号。"]
+    else:
+        state_status = "missing"
+        evidence = warnings or ["未检测到可复用登录态。"]
+
     return {
         "has_state": False,
+        "has_state_file": has_state_file,
+        "has_auth_signal": has_auth_signal,
+        "state_status": state_status,
+        "verification_checked_at": verification_checked_at,
         "method": "no_persistence",
         "confidence": "low",
         "summary": summary,
         "warnings": warnings,
-        "evidence": warnings or ["未检测到可复用登录态。"],
+        "evidence": evidence,
     }
 
 @router.get("/", response_model=List[SiteResponse])
@@ -303,11 +349,30 @@ def get_site_auth_state_status(site_id: int, db: Session = Depends(get_db)):
     if not site:
         raise HTTPException(status_code=404, detail="Site not found")
 
-    from app.core.executor import persistent_auth_state_summary
-
     return _auth_state_status_payload(
         persistent_auth_state_summary(site_id, expected_url=site.url)
     )
+
+
+@router.post("/{site_id}/auth-state/verify")
+async def verify_site_auth_state(
+    site_id: int,
+    payload: AuthStateVerifyRequest | None = None,
+    db: Session = Depends(get_db),
+):
+    """真实复验站点登录态，不返回任何敏感内容。"""
+    site = db.query(Site).filter(Site.id == site_id).first()
+    if not site:
+        raise HTTPException(status_code=404, detail="Site not found")
+    if not bool(getattr(site, "keep_logged_in", False)):
+        return _auth_state_status_payload(False)
+
+    summary = await verify_persistent_auth_state_for_site(
+        site_id,
+        site.url,
+        check_url=payload.check_url if payload else None,
+    )
+    return _auth_state_status_payload(summary)
 
 
 @router.get("/{site_id}", response_model=SiteResponse)

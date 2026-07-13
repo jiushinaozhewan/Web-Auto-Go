@@ -312,6 +312,53 @@ def test_auth_meta_payload_contains_only_summary_counts():
     assert "redacted" not in json.dumps(payload)
 
 
+def test_write_persistent_auth_verification_updates_meta(monkeypatch, tmp_path):
+    state_path = write_state(
+        tmp_path,
+        {
+            "cookies": [
+                {
+                    "name": "SESSION",
+                    "value": "redacted",
+                    "domain": "example.test",
+                    "path": "/",
+                }
+            ],
+            "origins": [],
+        },
+    )
+    meta_path = tmp_path / "site-5.auth-meta.json"
+    patch_state_path(monkeypatch, state_path)
+    monkeypatch.setattr(
+        executor,
+        "persistent_auth_meta_path_for_site",
+        lambda site_id: str(meta_path),
+    )
+    monkeypatch.setattr(
+        executor,
+        "persistent_auth_session_storage_path_for_site",
+        lambda site_id: str(tmp_path / "missing.session-storage.json"),
+    )
+
+    summary = executor.write_persistent_auth_verification(
+        5,
+        "https://example.test/Login",
+        {
+            "status": "failed",
+            "has_reusable_auth": False,
+            "final_url": "https://example.test/Login",
+            "reason": "复用后仍停留在登录页或检测到登录表单。",
+        },
+    )
+
+    assert summary["verification_status"] == "failed"
+    assert summary["verification_has_reusable_auth"] is False
+    payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert payload["verification"]["status"] == "failed"
+    assert payload["summary"]["matching_cookie_count"] == 1
+    assert "redacted" not in json.dumps(payload)
+
+
 def test_persistent_auth_state_summary_merges_meta_verification(monkeypatch, tmp_path):
     state_path = write_state(
         tmp_path,

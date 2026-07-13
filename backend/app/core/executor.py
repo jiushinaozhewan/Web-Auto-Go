@@ -410,7 +410,7 @@ def auth_meta_payload_from_summary(
     }
 
 
-def persistent_auth_state_summary(site_id: int, expected_url: str | None = None) -> Dict[str, Any]:
+def _persistent_auth_state_summary_from_files(site_id: int, expected_url: str | None = None) -> Dict[str, Any]:
     path = persistent_auth_state_path_for_site(site_id)
     summary = _storage_state_summary_from_file(path or "", expected_url=expected_url)
     session_summary = _session_storage_summary_from_file(
@@ -436,11 +436,121 @@ def persistent_auth_state_summary(site_id: int, expected_url: str | None = None)
             if warning != "Storage State 存在，但未检测到 cookie 或认证类 localStorage。"
         ]
     summary["profile"] = _auth_profile_from_summary(summary)
+    return summary
+
+
+def write_persistent_auth_verification(
+    site_id: int,
+    expected_url: str | None,
+    verification: Dict[str, Any],
+) -> Dict[str, Any]:
+    summary = _persistent_auth_state_summary_from_files(site_id, expected_url=expected_url)
+    meta_path = persistent_auth_meta_path_for_site(site_id)
+    if meta_path:
+        os.makedirs(os.path.dirname(meta_path), exist_ok=True)
+        with open(meta_path, "w", encoding="utf-8") as file:
+            json.dump(
+                auth_meta_payload_from_summary(summary, verification),
+                file,
+                ensure_ascii=False,
+                indent=2,
+            )
+    return persistent_auth_state_summary(site_id, expected_url=expected_url)
+
+
+async def verify_persistent_auth_state_for_site(
+    site_id: int,
+    url: str,
+    check_url: str | None = None,
+    timeout_ms: int = 30000,
+) -> Dict[str, Any]:
+    login_url = str(url or "").strip()
+    target_url = str(check_url or login_url).strip()
+    summary = persistent_auth_state_summary(site_id, expected_url=login_url)
+    if not target_url or not summary.get("has_state") or not summary.get("has_auth_signal"):
+        return summary
+
+    state_path = persistent_auth_state_path_for_site(site_id)
+    session_storage_path = persistent_auth_session_storage_path_for_site(site_id)
+    p = None
+    browser = None
+    context = None
+    page: Page | None = None
+    verification: Dict[str, Any] | None = None
+    try:
+        p = await async_playwright().start()
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        context_options: Dict[str, Any] = {"accept_downloads": True}
+        if state_path and os.path.exists(state_path):
+            context_options["storage_state"] = state_path
+        context = await browser.new_context(**context_options)
+        if session_storage_path and os.path.exists(session_storage_path):
+            await apply_session_storage_init_script(context, session_storage_path)
+        await context.add_init_script("""
+            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+            delete window.__playwright;
+            delete window.__pw_manual;
+        """)
+        page = await context.new_page()
+        await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        try:
+            await page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 5000))
+        except Exception:
+            pass
+        verification = auth_reuse_verification_from_observation(
+            final_url=getattr(page, "url", ""),
+            login_url=login_url,
+            has_login_form=await ActionExecutor()._page_has_login_form(page),
+        )
+    except Exception as exc:
+        if page is not None:
+            observed = auth_reuse_verification_from_observation(
+                final_url=getattr(page, "url", ""),
+                login_url=login_url,
+                has_login_form=await ActionExecutor()._page_has_login_form(page),
+            )
+            if observed.get("status") == "failed":
+                verification = observed
+        if verification is None:
+            verification = {
+                "status": "unknown",
+                "has_reusable_auth": False,
+                "final_url": getattr(page, "url", "") if page is not None else "",
+                "reason": f"复用验证未完成: {format_exception(exc)}",
+            }
+    finally:
+        try:
+            if context is not None:
+                await context.close()
+        except Exception:
+            pass
+        try:
+            if browser is not None:
+                await browser.close()
+        except Exception:
+            pass
+        try:
+            if p is not None:
+                await p.stop()
+        except Exception:
+            pass
+
+    return write_persistent_auth_verification(site_id, login_url, verification)
+
+
+def persistent_auth_state_summary(site_id: int, expected_url: str | None = None) -> Dict[str, Any]:
+    summary = _persistent_auth_state_summary_from_files(site_id, expected_url=expected_url)
     try:
         meta = _load_json_file(persistent_auth_meta_path_for_site(site_id))
     except Exception:
         meta = None
     if isinstance(meta, dict):
+        captured_at = meta.get("captured_at")
+        if isinstance(captured_at, str):
+            summary["verification_checked_at"] = captured_at
         profile = meta.get("profile")
         if isinstance(profile, dict):
             summary["profile"] = profile
@@ -1290,6 +1400,23 @@ class ActionExecutor:
                                 )
                         except Exception as exc:
                             log(f"⚠️ 保存保持登录状态失败: {format_exception(exc)}")
+
+                    elif storage_state_path and context is not None and result.get("status") == "error" and page is not None:
+                        try:
+                            verification = auth_reuse_verification_from_observation(
+                                final_url=getattr(page, "url", ""),
+                                login_url=str(site_config.get("url") or ""),
+                                has_login_form=await self._page_has_login_form(page),
+                            )
+                            if verification.get("status") == "failed":
+                                write_persistent_auth_verification(
+                                    site_id,
+                                    str(site_config.get("url") or ""),
+                                    verification,
+                                )
+                                log("🔐 已标记保持登录状态失效：执行失败时检测到登录页信号")
+                        except Exception as exc:
+                            log(f"⚠️ 更新保持登录验证状态失败: {format_exception(exc)}")
 
                     log("🔌 断开客户端浏览器连接" if remote_browser else "🔒 关闭浏览器")
                     try:

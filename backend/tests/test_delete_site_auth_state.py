@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import types
 from datetime import datetime
@@ -89,15 +90,42 @@ def test_auth_state_status_payload_selects_storage_state_when_verified():
             "origin_count": 0,
             "local_storage_count": 0,
             "auth_like_local_storage_count": 0,
+            "verification_status": "verified",
+            "verification_has_reusable_auth": True,
+            "verification_checked_at": datetime.now().isoformat(),
             "warnings": [],
         }
     )
 
     assert payload["has_state"] is True
+    assert payload["has_state_file"] is True
+    assert payload["state_status"] == "verified"
     assert payload["method"] == "storage_state"
     assert payload["confidence"] == "high"
     assert payload["summary"]["matching_cookie_count"] == 1
     assert any("可复用登录态" in item for item in payload["evidence"])
+
+
+def test_auth_state_status_payload_marks_auth_signal_without_verification_as_unverified():
+    payload = sites_api._auth_state_status_payload(
+        {
+            "has_state": True,
+            "has_auth_signal": True,
+            "cookie_count": 1,
+            "matching_cookie_count": 1,
+            "origin_count": 0,
+            "local_storage_count": 0,
+            "auth_like_local_storage_count": 0,
+            "verification_status": "unknown",
+            "warnings": [],
+        }
+    )
+
+    assert payload["has_state"] is False
+    assert payload["has_state_file"] is True
+    assert payload["has_auth_signal"] is True
+    assert payload["state_status"] == "unverified"
+    assert payload["method"] == "no_persistence"
 
 
 def test_auth_state_status_payload_falls_back_when_missing():
@@ -115,6 +143,8 @@ def test_auth_state_status_payload_falls_back_when_missing():
     )
 
     assert payload["has_state"] is False
+    assert payload["has_state_file"] is False
+    assert payload["state_status"] == "missing"
     assert payload["method"] == "no_persistence"
     assert payload["confidence"] == "low"
     assert payload["warnings"] == ["未找到 Storage State 文件。"]
@@ -135,6 +165,8 @@ def test_auth_state_status_payload_rejects_state_without_auth_signal():
     )
 
     assert payload["has_state"] is False
+    assert payload["has_state_file"] is True
+    assert payload["state_status"] == "unsupported"
     assert payload["method"] == "no_persistence"
     assert payload["confidence"] == "low"
     assert payload["summary"]["local_storage_count"] == 1
@@ -160,8 +192,48 @@ def test_auth_state_status_payload_rejects_failed_reuse_verification():
     )
 
     assert payload["has_state"] is False
+    assert payload["has_state_file"] is True
+    assert payload["state_status"] == "failed"
     assert payload["method"] == "no_persistence"
     assert payload["confidence"] == "low"
+
+
+def test_verify_site_auth_state_returns_sanitized_status(monkeypatch):
+    site = SimpleNamespace(
+        id=42,
+        url="https://example.test/Login",
+        keep_logged_in=True,
+    )
+    db = FakeDB(site)
+    calls = []
+
+    async def fake_verify(site_id, url, check_url=None):
+        calls.append((site_id, url, check_url))
+        return {
+            "has_state": True,
+            "has_auth_signal": True,
+            "cookie_count": 1,
+            "matching_cookie_count": 1,
+            "origin_count": 0,
+            "local_storage_count": 0,
+            "auth_like_local_storage_count": 0,
+            "session_storage_count": 0,
+            "auth_like_session_storage_count": 0,
+            "verification_status": "failed",
+            "verification_reason": "复用后仍停留在登录页或检测到登录表单。",
+            "verification_has_reusable_auth": False,
+            "warnings": [],
+        }
+
+    monkeypatch.setattr(sites_api, "verify_persistent_auth_state_for_site", fake_verify)
+
+    result = asyncio.run(sites_api.verify_site_auth_state(42, db=db))
+
+    assert calls == [(42, "https://example.test/Login", None)]
+    assert result["state_status"] == "failed"
+    assert result["has_state"] is False
+    assert result["has_state_file"] is True
+    assert "复用后仍停留在登录页" in result["warnings"][0]
 
 
 def test_site_response_does_not_return_plaintext_credentials(monkeypatch):

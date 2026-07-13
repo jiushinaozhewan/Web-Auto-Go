@@ -28,7 +28,7 @@ describe('auth capability detector', () => {
     expect(capabilities.hasOfficialApi).toBe(true);
     expect(result.method).toBe('storage_state');
     expect(result.reason).toContain('官方 API');
-    expect(result.reason).toContain('需配置');
+    expect(result.reason).toContain('需要手动登录并验证');
   });
 
   it('falls back to browser profile when official API auth details are not detected', () => {
