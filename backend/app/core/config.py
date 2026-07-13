@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     # 并发控制（个人使用：避免同时打开太多浏览器导致机器卡死）
     MAX_CONCURRENT_EXECUTIONS: int = 10
     MAX_CONCURRENT_TEST_EXECUTIONS: int = 2
+    MAX_CONCURRENT_AUTH_VERIFICATIONS: int = 2
 
     class Config:
         case_sensitive = True

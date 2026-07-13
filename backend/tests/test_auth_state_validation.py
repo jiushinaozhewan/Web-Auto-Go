@@ -403,3 +403,192 @@ def test_persistent_auth_state_summary_merges_meta_verification(monkeypatch, tmp
     assert summary["verification_status"] == "failed"
     assert summary["verification_reason"] == "复用后仍停留在登录页或检测到登录表单。"
     assert summary["profile"]["strategy"] == "cookie_storage_state"
+
+
+def test_verify_persistent_auth_state_returns_unknown_when_login_form_probe_raises(
+    monkeypatch,
+    tmp_path,
+):
+    state_path = write_state(
+        tmp_path,
+        {
+            "cookies": [
+                {
+                    "name": "SESSION",
+                    "value": "redacted",
+                    "domain": "example.test",
+                    "path": "/",
+                }
+            ],
+            "origins": [],
+        },
+    )
+    meta_path = tmp_path / "site-5.auth-meta.json"
+    patch_state_path(monkeypatch, state_path)
+    monkeypatch.setattr(
+        executor,
+        "persistent_auth_meta_path_for_site",
+        lambda site_id: str(meta_path),
+    )
+    monkeypatch.setattr(
+        executor,
+        "persistent_auth_session_storage_path_for_site",
+        lambda site_id: str(tmp_path / "missing.session-storage.json"),
+    )
+
+    class FakePage:
+        url = ""
+
+        async def goto(self, *_args, **_kwargs):
+            raise RuntimeError("network down")
+
+    class FakeContext:
+        async def add_init_script(self, *_args, **_kwargs):
+            return None
+
+        async def new_page(self):
+            return FakePage()
+
+        async def close(self):
+            return None
+
+    class FakeBrowser:
+        async def new_context(self, **_kwargs):
+            return FakeContext()
+
+        async def close(self):
+            return None
+
+    class FakeChromium:
+        async def launch(self, **_kwargs):
+            return FakeBrowser()
+
+    class FakePlaywright:
+        chromium = FakeChromium()
+
+        async def stop(self):
+            return None
+
+    class FakeAsyncPlaywright:
+        async def start(self):
+            return FakePlaywright()
+
+    async def probe_raises(self, page):
+        raise RuntimeError("page closed")
+
+    monkeypatch.setattr(executor, "async_playwright", lambda: FakeAsyncPlaywright())
+    monkeypatch.setattr(executor.ActionExecutor, "_page_has_login_form", probe_raises)
+
+    summary = asyncio.run(
+        executor.verify_persistent_auth_state_for_site(
+            5,
+            "https://example.test/Login",
+        )
+    )
+
+    assert summary["verification_status"] == "unknown"
+    assert summary["verification_has_reusable_auth"] is False
+    assert "复用验证未完成" in summary["verification_reason"]
+
+
+def test_verify_persistent_auth_state_uses_auth_verification_semaphore(
+    monkeypatch,
+    tmp_path,
+):
+    state_path = write_state(
+        tmp_path,
+        {
+            "cookies": [
+                {
+                    "name": "SESSION",
+                    "value": "redacted",
+                    "domain": "example.test",
+                    "path": "/",
+                }
+            ],
+            "origins": [],
+        },
+    )
+    meta_path = tmp_path / "site-5.auth-meta.json"
+    patch_state_path(monkeypatch, state_path)
+    monkeypatch.setattr(
+        executor,
+        "persistent_auth_meta_path_for_site",
+        lambda site_id: str(meta_path),
+    )
+    monkeypatch.setattr(
+        executor,
+        "persistent_auth_session_storage_path_for_site",
+        lambda site_id: str(tmp_path / "missing.session-storage.json"),
+    )
+
+    class FakeSemaphore:
+        def __init__(self):
+            self.entered = 0
+
+        async def __aenter__(self):
+            self.entered += 1
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class FakeLocator:
+        async def count(self):
+            return 0
+
+    class FakePage:
+        url = "https://example.test/dashboard"
+
+        async def goto(self, *_args, **_kwargs):
+            return None
+
+        async def wait_for_load_state(self, *_args, **_kwargs):
+            return None
+
+        def locator(self, *_args, **_kwargs):
+            return FakeLocator()
+
+    class FakeContext:
+        async def add_init_script(self, *_args, **_kwargs):
+            return None
+
+        async def new_page(self):
+            return FakePage()
+
+        async def close(self):
+            return None
+
+    class FakeBrowser:
+        async def new_context(self, **_kwargs):
+            return FakeContext()
+
+        async def close(self):
+            return None
+
+    class FakeChromium:
+        async def launch(self, **_kwargs):
+            return FakeBrowser()
+
+    class FakePlaywright:
+        chromium = FakeChromium()
+
+        async def stop(self):
+            return None
+
+    class FakeAsyncPlaywright:
+        async def start(self):
+            return FakePlaywright()
+
+    fake_semaphore = FakeSemaphore()
+    monkeypatch.setattr(executor, "async_playwright", lambda: FakeAsyncPlaywright())
+    monkeypatch.setattr(executor, "_auth_verification_semaphore", fake_semaphore, raising=False)
+
+    summary = asyncio.run(
+        executor.verify_persistent_auth_state_for_site(
+            5,
+            "https://example.test/Login",
+        )
+    )
+
+    assert fake_semaphore.entered == 1
+    assert summary["verification_status"] == "verified"

@@ -27,6 +27,7 @@ _running_executors: DefaultDict[int, List['ActionExecutor']] = defaultdict(list)
 # 并发控制：分别限制后台/测试模式并发（测试模式开窗口更吃资源）
 _execution_semaphore = asyncio.Semaphore(max(1, int(getattr(settings, "MAX_CONCURRENT_EXECUTIONS", 10))))
 _test_execution_semaphore = asyncio.Semaphore(max(1, int(getattr(settings, "MAX_CONCURRENT_TEST_EXECUTIONS", 2))))
+_auth_verification_semaphore = asyncio.Semaphore(max(1, int(getattr(settings, "MAX_CONCURRENT_AUTH_VERIFICATIONS", 2))))
 
 
 def persistent_auth_state_path_for_site(site_id: int) -> str | None:
@@ -458,6 +459,22 @@ def write_persistent_auth_verification(
     return persistent_auth_state_summary(site_id, expected_url=expected_url)
 
 
+async def page_has_login_form(page: Page | None) -> bool:
+    if page is None:
+        return False
+    for selector in (
+        'input[type="password"]',
+        'input[name="password"]',
+        'input[autocomplete="current-password"]',
+    ):
+        try:
+            if await page.locator(selector).count() > 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 async def verify_persistent_auth_state_for_site(
     site_id: int,
     url: str,
@@ -470,6 +487,21 @@ async def verify_persistent_auth_state_for_site(
     if not target_url or not summary.get("has_state") or not summary.get("has_auth_signal"):
         return summary
 
+    async with _auth_verification_semaphore:
+        return await _verify_persistent_auth_state_for_site_unlocked(
+            site_id,
+            login_url,
+            target_url,
+            timeout_ms=timeout_ms,
+        )
+
+
+async def _verify_persistent_auth_state_for_site_unlocked(
+    site_id: int,
+    login_url: str,
+    target_url: str,
+    timeout_ms: int = 30000,
+) -> Dict[str, Any]:
     state_path = persistent_auth_state_path_for_site(site_id)
     session_storage_path = persistent_auth_session_storage_path_for_site(site_id)
     p = None
@@ -503,14 +535,14 @@ async def verify_persistent_auth_state_for_site(
         verification = auth_reuse_verification_from_observation(
             final_url=getattr(page, "url", ""),
             login_url=login_url,
-            has_login_form=await ActionExecutor()._page_has_login_form(page),
+            has_login_form=await page_has_login_form(page),
         )
     except Exception as exc:
         if page is not None:
             observed = auth_reuse_verification_from_observation(
                 final_url=getattr(page, "url", ""),
                 login_url=login_url,
-                has_login_form=await ActionExecutor()._page_has_login_form(page),
+                has_login_form=await page_has_login_form(page),
             )
             if observed.get("status") == "failed":
                 verification = observed
@@ -759,19 +791,7 @@ class ActionExecutor:
         )
 
     async def _page_has_login_form(self, page: Page | None) -> bool:
-        if page is None:
-            return False
-        for selector in (
-            'input[type="password"]',
-            'input[name="password"]',
-            'input[autocomplete="current-password"]',
-        ):
-            try:
-                if await page.locator(selector).count() > 0:
-                    return True
-            except Exception:
-                continue
-        return False
+        return await page_has_login_form(page)
 
     def _pick_action_test_timeout_ms(self, action: Dict[str, Any]) -> int:
         """即时测试必须有硬超时，避免拾取界面被单个动作长期占用。"""

@@ -593,38 +593,43 @@ export function SitesPageNew() {
                       <Globe className="h-3 w-3" />
                       {formatAuthMethod(site.login_method)}
                     </span>
-                    {site.keep_logged_in && (
-                      <span className="inline-flex items-center gap-1">
-                        <span
-                          className={cn(
-                            'inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium',
-                            getAuthStateDisplay(site).className,
-                          )}
-                          title={getAuthStateDisplay(site).title}
-                        >
-                          {getAuthStateDisplay(site).label}
-                        </span>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon"
-                          className="h-6 w-6"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            handleVerifyAuthState(site);
-                          }}
-                          disabled={verifyingAuthSiteId === site.id}
-                          title="验证登录态"
-                        >
-                          <RefreshCw
-                            className={cn(
-                              'h-3 w-3',
-                              verifyingAuthSiteId === site.id && 'animate-spin',
-                            )}
-                          />
-                        </Button>
-                      </span>
-                    )}
+                    {site.keep_logged_in &&
+                      (() => {
+                        const authDisplay = getAuthStateDisplay(site);
+                        return (
+                          <span className="inline-flex items-center gap-1">
+                            <span
+                              className={cn(
+                                'inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium',
+                                authDisplay.className,
+                              )}
+                              title={authDisplay.title}
+                            >
+                              {authDisplay.label}
+                            </span>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              className="h-6 w-6"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                handleVerifyAuthState(site);
+                              }}
+                              disabled={verifyingAuthSiteId === site.id}
+                              title="验证登录态"
+                              aria-label="验证登录态"
+                            >
+                              <RefreshCw
+                                className={cn(
+                                  'h-3 w-3',
+                                  verifyingAuthSiteId === site.id && 'animate-spin',
+                                )}
+                              />
+                            </Button>
+                          </span>
+                        );
+                      })()}
                     <span className="inline-flex items-center gap-1">
                       <Clock className="h-3 w-3" />
                       {formatScheduleLabel(site)}

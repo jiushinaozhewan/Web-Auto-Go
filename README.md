@@ -16,9 +16,11 @@ Web Auto Go 面向本机办公自动化场景：站点管理、元素拾取、�
 
 - [适合做什么](#适合做什么)
 - [功能亮点](#功能亮点)
+- [技术栈](#技术栈)
 - [架构概览](#架构概览)
 - [快速启动](#快速启动)
 - [常用命令](#常用命令)
+- [运行配置](#运行配置)
 - [登录态与凭证](#登录态与凭证)
 - [安全边界](#安全边界)
 - [发布前检查](#发布前检查)
@@ -50,6 +52,16 @@ Web Auto Go 适合这些重复、规则明确、需要本机登录环境的网�
 | 脚本导入导出 | 导出站点动作配置，默认不携带账号、密码、Cookie、Token 或登录态文件。 |
 | 验证码策略 | 支持 ddddocr、PaddleOCR 等可扩展策略，并保留人工兜底能力。 |
 | 本机安全 | 默认监听 `127.0.0.1`，可选 API Key 保护接口。 |
+
+## 技术栈
+
+| 层 | 技术 |
+| --- | --- |
+| 前端 | React 18、TypeScript、Vite、Tailwind CSS、React Query |
+| 后端 | FastAPI、SQLAlchemy、SQLite、Playwright、APScheduler |
+| 桌面端 | Tauri 2、Rust sidecar |
+| 自动化 | Playwright 浏览器控制、Storage State、下载/打印辅助、执行 trace |
+| 测试 | Pytest、Vitest、TypeScript build、ESLint |
 
 ## 架构概览
 
@@ -157,6 +169,22 @@ npm run tauri:build
 | `npm run check:frontend-entry` | 检查前端入口。 |
 | `python -m pytest -q` | 在 `backend/` 目录下执行后端测试。 |
 
+## 运行配置
+
+常用环境变量：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `UVICORN_HOST` | `127.0.0.1` | 后端监听地址。确需局域网访问时再改为 `0.0.0.0`。 |
+| `UVICORN_PORT` | 根脚本使用 `8010` | 后端端口。 |
+| `API_KEY` | 空 | 可选接口保护密钥；设置后请求需携带 `X-API-Key` 或 `api_key`。 |
+| `VITE_API_KEY` | 空 | 前端自动携带的 API Key，应与后端 `API_KEY` 一致。 |
+| `SECRET_KEY` | 空 | 预留给 JWT/历史兼容场景；建议长期使用时设置强随机值。 |
+| `CREDENTIALS_ENCRYPTION_KEY` | 空 | 凭证加密密钥；未设置时使用本机随机密钥文件。 |
+| `MAX_CONCURRENT_EXECUTIONS` | `10` | 后台执行最大并发数。 |
+| `MAX_CONCURRENT_TEST_EXECUTIONS` | `2` | 测试/可视化执行最大并发数。 |
+| `MAX_CONCURRENT_AUTH_VERIFICATIONS` | `2` | 登录态真实复验最大并发数，避免同时启动过多 headless 浏览器。 |
+
 ## 使用流程
 
 1. 启动后端和前端。
@@ -183,6 +211,8 @@ Web Auto Go 支持“保存登录态”，但它不是对所有网站都长期�
 | `登录态失效` | 复用后仍停留在登录页，或检测到密码输入框等登录表单信号。 |
 | `登录态未验证` | 检测到可能的认证状态，但尚未真实复验。 |
 | `未保存登录态` | 没有可复用状态，或站点只保存了非认证类前端数据。 |
+
+复验过程会打开临时 headless 浏览器。系统会限制复验并发，并在弱网、目标站点超时或页面不可用时返回脱敏的 `unknown` 状态摘要，而不是把 Cookie、Token、登录态文件或原始浏览器状态返回给前端。
 
 常见失效原因：
 
