@@ -2,6 +2,7 @@ import json
 import asyncio
 import sys
 import types
+from types import SimpleNamespace
 
 playwright_module = types.ModuleType("playwright")
 playwright_async_api_module = types.ModuleType("playwright.async_api")
@@ -592,3 +593,115 @@ def test_verify_persistent_auth_state_uses_auth_verification_semaphore(
 
     assert fake_semaphore.entered == 1
     assert summary["verification_status"] == "verified"
+
+
+def test_solve_captcha_dom_source_defaults_to_longer_wait_timeout(monkeypatch):
+    captured = {}
+
+    class FakeLocator:
+        first = None
+
+        def __init__(self):
+            self.first = self
+
+        async def wait_for(self, **kwargs):
+            captured["timeout"] = kwargs.get("timeout")
+
+        async def screenshot(self):
+            return b"fake-png"
+
+    class FakePage:
+        def locator(self, selector):
+            captured["selector"] = selector
+            return FakeLocator()
+
+    class FakeCaptchaService:
+        async def solve(self, request):
+            captured["request_base64"] = str(request.base64 or "")
+            return SimpleNamespace(
+                success=True,
+                result_text="1234",
+                click_points=None,
+                slider_offset=None,
+                error=None,
+                task_id=None,
+            )
+
+    monkeypatch.setattr(executor, "get_captcha_service", lambda: FakeCaptchaService())
+    action = {
+        "type": "solve_captcha",
+        "strategy_id": "fake-strategy",
+        "source": {
+            "mode": "dom",
+            "selector": "img.captcha",
+            "attribute": "screenshot",
+        },
+    }
+    action_executor = executor.ActionExecutor()
+
+    asyncio.run(action_executor._handle_solve_captcha(FakePage(), action, {}))
+
+    assert captured["selector"] == "img.captcha"
+    assert captured["timeout"] == 15000
+    assert captured["request_base64"].startswith("data:image/png;base64,")
+    assert action_executor.context_vars["captcha_text"] == "1234"
+
+
+def test_solve_captcha_dom_relative_src_falls_back_to_element_screenshot(monkeypatch):
+    captured = {}
+
+    class FakeLocator:
+        first = None
+
+        def __init__(self):
+            self.first = self
+
+        async def wait_for(self, **kwargs):
+            captured["timeout"] = kwargs.get("timeout")
+
+        async def get_attribute(self, name):
+            captured["attribute"] = name
+            return "/xsids/Account/VerifyCode"
+
+        async def screenshot(self):
+            captured["screenshot_called"] = True
+            return b"fake-png"
+
+    class FakePage:
+        def locator(self, selector):
+            captured["selector"] = selector
+            return FakeLocator()
+
+    class FakeCaptchaService:
+        async def solve(self, request):
+            captured["request_base64"] = request.base64
+            captured["request_image_url"] = request.image_url
+            return SimpleNamespace(
+                success=True,
+                result_text="5678",
+                click_points=None,
+                slider_offset=None,
+                error=None,
+                task_id=None,
+            )
+
+    monkeypatch.setattr(executor, "get_captcha_service", lambda: FakeCaptchaService())
+    action = {
+        "type": "solve_captcha",
+        "strategy_id": "fake-strategy",
+        "source": {
+            "mode": "dom",
+            "selector": "img.captcha",
+            "attribute": "src",
+        },
+    }
+    action_executor = executor.ActionExecutor()
+
+    asyncio.run(action_executor._handle_solve_captcha(FakePage(), action, {}))
+
+    assert captured["selector"] == "img.captcha"
+    assert captured["attribute"] == "src"
+    assert captured["screenshot_called"] is True
+    assert captured["request_base64"].startswith("data:image/png;base64,")
+    assert captured["request_image_url"] is None
+    assert action_executor.context_vars["captcha_text"] == "5678"

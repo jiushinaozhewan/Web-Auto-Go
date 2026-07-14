@@ -12,8 +12,17 @@ Web Auto Go 面向本机办公自动化场景：站点管理、元素拾取、�
 
 重要边界：本仓库只保存源码、通用配置和文档。账号、密码、Cookie、Token、数据库、浏览器登录态、trace、截图、下载文件等本机数据不应提交到 GitHub。
 
+## 近期更新
+
+- 验证码动作支持自定义等待时间，默认 `15000ms`，便于区分页面加载慢、选择器错误和识别策略失败。
+- 新增验证码图片来源兜底：当验证码 `img.src` 不是完整 `http/https` 地址时，后端会自动回退为元素截图，避免把相对路径交给 OCR 策略。
+- 元素拾取新增验证码动作时默认使用 `screenshot`，与拾取测试保持一致，减少“拾取能识别、正式执行失败”的差异。
+- 登录态真实复验增加并发保护和登录表单检测，避免把已失效状态误显示为有效登录态。
+- 动作编辑器支持配置验证码等待超时，已有旧动作打开后会补齐默认值。
+
 ## 目录
 
+- [近期更新](#近期更新)
 - [适合做什么](#适合做什么)
 - [功能亮点](#功能亮点)
 - [技术栈](#技术栈)
@@ -22,6 +31,7 @@ Web Auto Go 面向本机办公自动化场景：站点管理、元素拾取、�
 - [常用命令](#常用命令)
 - [运行配置](#运行配置)
 - [登录态与凭证](#登录态与凭证)
+- [验证码识别](#验证码识别)
 - [安全边界](#安全边界)
 - [发布前检查](#发布前检查)
 - [项目结构](#项目结构)
@@ -50,7 +60,7 @@ Web Auto Go 适合这些重复、规则明确、需要本机登录环境的网�
 | 登录态状态 | 区分 `登录态有效`、`登录态失效`、`登录态未验证`、`未保存登录态`，减少误判。 |
 | 执行日志 | 保存执行结果、运行日志、失败截图、trace 和下载文件入口。 |
 | 脚本导入导出 | 导出站点动作配置，默认不携带账号、密码、Cookie、Token 或登录态文件。 |
-| 验证码策略 | 支持 ddddocr、PaddleOCR 等可扩展策略，并保留人工兜底能力。 |
+| 验证码策略 | 支持 ddddocr、PaddleOCR 等可扩展策略、截图优先识别、自定义等待时间和人工兜底。 |
 | 本机安全 | 默认监听 `127.0.0.1`，可选 API Key 保护接口。 |
 
 ## 技术栈
@@ -223,6 +233,47 @@ Web Auto Go 支持“保存登录态”，但它不是对所有网站都长期�
 
 导出站点脚本时，只应导出动作流程和选择器，不应导出账号、密码、Cookie、Token 或登录态文件。
 
+## 验证码识别
+
+验证码动作 `solve_captcha` 支持三类图片来源：
+
+| 来源 | 说明 | 推荐场景 |
+| --- | --- | --- |
+| `screenshot` | 对页面中的验证码元素截图，并把 base64 图片交给识别策略。 | 推荐默认方式，适合相对路径、动态验证码、需要浏览器会话的图片。 |
+| `src` / URL | 从元素属性或配置中读取图片 URL，再由识别服务下载。 | 仅适合完整、可公开访问的 `http/https` 图片地址。 |
+| `context` | 从运行时变量读取 base64 或 URL。 | 前置动作已提取验证码图片时使用。 |
+
+当前默认策略是“截图优先”：
+
+- 拾取添加验证码动作时默认保存 `source.attribute = "screenshot"`。
+- 旧动作如果仍配置为 `source.attribute = "src"`，当读取到的 `src` 不是完整 `http/https` 地址时，后端会自动回退为元素截图。
+- `data:image/...;base64,...` 会继续按 base64 直接识别。
+- 完整 `http://` 或 `https://` 图片地址会继续按 URL 识别。
+
+动作编辑器中可以配置验证码等待超时：
+
+```json
+{
+  "type": "solve_captcha",
+  "timeout": 15000,
+  "source": {
+    "mode": "dom",
+    "selector": "img.captcha",
+    "attribute": "screenshot"
+  },
+  "strategy_id": "paddle-general",
+  "fallback_strategies": ["dddocr-text"],
+  "allow_manual": true,
+  "save_as": "captcha_text"
+}
+```
+
+排查建议：
+
+- 如果报 `Timeout ... exceeded`，优先检查验证码元素 selector、iframe/frame、弹窗窗口切换和页面是否已到登录页。
+- 如果报 `require_manual_input`，说明自动策略没有成功；检查策略配置、图片来源和 fallback 策略。
+- 如果拾取测试能识别但正式执行失败，优先确认正式动作是否使用了 `screenshot`，以及是否在同一页面上下文中执行。
+
 ## 动作变量
 
 动作脚本可以通过变量占位符引用运行时数据：
@@ -287,7 +338,9 @@ $env:VITE_API_KEY="same-value-as-backend"
 git status --short
 git diff --check
 git diff --cached --name-only
-rg -n "password|passwd|pwd|token|secret|cookie|session|credential|storage-state|session-storage|auth-meta" .
+git diff --cached
+git diff --cached --name-only | rg -n "(^|/)(\.env|.*\.db|.*\.sqlite|.*\.sqlite3|credentials\.key|.*storage-state\.json|.*session-storage\.json|.*auth-meta\.json|artifacts/|backend/artifacts/|node_modules/|frontend/dist/|backend/venv/|temp/)"
+git diff --cached | rg -n "password|passwd|pwd|token|secret|cookie|authorization|credential|storage-state|session-storage|auth-meta|BEGIN [A-Z ]*PRIVATE KEY"
 npm run lint
 npm run test
 npm run build

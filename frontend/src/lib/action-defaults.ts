@@ -1,0 +1,1 @@
+export const CAPTCHA_ACTION_TIMEOUT_MS = 15000;

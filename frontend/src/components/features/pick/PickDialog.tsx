@@ -17,6 +17,7 @@ import type { Action, CaptchaSolveResponsePayload, CaptchaStrategyInfo, Site } f
 import { usePickStream } from '@/hooks/use-execution';
 import { useCaptchaStrategies, useCaptchaTest } from '@/hooks/use-captcha';
 import apiClient from '@/lib/api-client';
+import { CAPTCHA_ACTION_TIMEOUT_MS } from '@/lib/action-defaults';
 import { applyPickedFillValue, hasFillAction } from '@/lib/pick-actions';
 import {
   Dialog,
@@ -534,7 +535,7 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
       toast.error('请选择主策略');
       return;
     }
-    const attribute = localPickResult.tag === 'img' ? 'src' : 'screenshot';
+    const attribute = 'screenshot';
     const frameSource = {
       ...(localPickResult.frame_url ? { frame_url: String(localPickResult.frame_url) } : {}),
       ...(localPickResult.frame_name ? { frame_name: String(localPickResult.frame_name) } : {}),
@@ -545,6 +546,7 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
     const actionPayload: Action = {
       type: 'solve_captcha',
       action_name: pickedActionName || undefined,
+      timeout: CAPTCHA_ACTION_TIMEOUT_MS,
       source: {
         mode: 'dom',
         selector: localPickResult.selector,

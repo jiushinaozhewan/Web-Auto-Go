@@ -28,6 +28,7 @@ _running_executors: DefaultDict[int, List['ActionExecutor']] = defaultdict(list)
 _execution_semaphore = asyncio.Semaphore(max(1, int(getattr(settings, "MAX_CONCURRENT_EXECUTIONS", 10))))
 _test_execution_semaphore = asyncio.Semaphore(max(1, int(getattr(settings, "MAX_CONCURRENT_TEST_EXECUTIONS", 2))))
 _auth_verification_semaphore = asyncio.Semaphore(max(1, int(getattr(settings, "MAX_CONCURRENT_AUTH_VERIFICATIONS", 2))))
+DEFAULT_CAPTCHA_WAIT_TIMEOUT_MS = 15000
 
 
 def persistent_auth_state_path_for_site(site_id: int) -> str | None:
@@ -4887,21 +4888,27 @@ class ActionExecutor:
             if not selector:
                 raise ValueError("solve_captcha.source.selector 不能为空")
             attr_name = (source.get("attribute") or "src").strip()
-            wait_timeout = int(source.get("timeout") or action.get("timeout") or 5000)
+            wait_timeout = int(source.get("timeout") or action.get("timeout") or DEFAULT_CAPTCHA_WAIT_TIMEOUT_MS)
             target = self._resolve_action_target(page, source, credentials)
             loc = target.locator(selector).first
             await loc.wait_for(state="visible", timeout=wait_timeout)
-            if attr_name == "screenshot":
+            async def capture_screenshot_base64() -> str:
                 shot = await loc.screenshot()
-                base64_value = "data:image/png;base64," + base64.b64encode(shot).decode("ascii")
+                return "data:image/png;base64," + base64.b64encode(shot).decode("ascii")
+
+            if attr_name == "screenshot":
+                base64_value = await capture_screenshot_base64()
             else:
                 attr_value = await loc.get_attribute(attr_name)
                 if not attr_value:
                     raise ValueError("未能获取验证码属性值")
+                attr_value = attr_value.strip()
                 if attr_value.startswith("data:image"):
                     base64_value = attr_value
-                else:
+                elif attr_value.startswith(("http://", "https://")):
                     image_url = attr_value
+                else:
+                    base64_value = await capture_screenshot_base64()
         elif mode == "url":
             image_url = self._resolve_template(source.get("url"), credentials)
         elif mode == "context":

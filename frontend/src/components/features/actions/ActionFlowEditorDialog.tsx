@@ -37,6 +37,7 @@ import {
 import type { LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Action } from '@/types';
+import { CAPTCHA_ACTION_TIMEOUT_MS } from '@/lib/action-defaults';
 
 interface ActionFlowEditorDialogProps {
   open: boolean;
@@ -230,6 +231,7 @@ function createAction(type: string = 'click', customActionTypes: CustomActionDef
       return {
         type,
         source: { mode: 'dom', selector: '', attribute: 'screenshot' },
+        timeout: CAPTCHA_ACTION_TIMEOUT_MS,
         save_as: 'captcha_text',
         allow_manual: true,
       };
@@ -338,6 +340,9 @@ function normalizeActionTree(actions: Action[]): Action[] {
     }
     if (next.type === 'find_colors') {
       next.points = coerceColorPoints(next.points);
+    }
+    if (next.type === 'solve_captcha' && !Number.isFinite(Number(next.timeout))) {
+      next.timeout = CAPTCHA_ACTION_TIMEOUT_MS;
     }
     for (const key of CHILD_KEYS) {
       if (Array.isArray(next[key])) {
@@ -499,7 +504,7 @@ export function ActionFlowEditorDialog({
 
   useEffect(() => {
     if (open) {
-      setActions(JSON.parse(JSON.stringify(initialActions || [])));
+      setActions(normalizeActionTree(JSON.parse(JSON.stringify(initialActions || []))));
       setLoopCount(initialLoopCount || 1);
       setActionIntervalMs(initialActionIntervalMs || 0);
       setExpandedActions({});
@@ -1020,6 +1025,7 @@ export function ActionFlowEditorDialog({
 
   const renderNormalFields = (action: Action, index: number, path: ActionListPath) => {
     const setField = (field: string, value: unknown) => updateAction(path, index, field, value);
+    const pathKey = actionPathKey(path, index);
     const needsSelector = ['click', 'fill', 'wait', 'extract', 'drag'].includes(action.type);
     const needsTimeout = ['click', 'wait', 'navigate', 'extract', 'drag', 'print'].includes(action.type);
     const colorPoints = coerceColorPoints(action.points);
@@ -1541,6 +1547,22 @@ export function ActionFlowEditorDialog({
                   value={action.save_as || 'captcha_text'}
                   onChange={(event) => setField('save_as', event.target.value)}
                 />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor={`${pathKey}-captcha-timeout`}>等待超时（毫秒）</Label>
+                <Input
+                  id={`${pathKey}-captcha-timeout`}
+                  type="number"
+                  min={1000}
+                  max={300000}
+                  step={1000}
+                  value={action.timeout ?? ''}
+                  onChange={(event) => setField('timeout', parseInt(event.target.value) || undefined)}
+                  placeholder={String(CAPTCHA_ACTION_TIMEOUT_MS)}
+                />
+                <p className="text-xs text-muted-foreground">
+                  默认 {CAPTCHA_ACTION_TIMEOUT_MS}ms。验证码元素出现慢时可调大，用于排查是否真实超时。
+                </p>
               </div>
             </div>
             {action.source?.mode !== 'context' && (
