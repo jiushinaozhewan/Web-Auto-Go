@@ -96,6 +96,10 @@ def _site_to_script_data(site: Site) -> SiteScriptData:
         schedule_time=_normalize_script_schedule_time(site.schedule_time),
         schedule_interval_minutes=getattr(site, "schedule_interval_minutes", None),
         schedule_date=getattr(site, "schedule_date", None),
+        preferred_captcha_strategy_id=getattr(site, "preferred_captcha_strategy_id", None),
+        auth_check_url=getattr(site, "auth_check_url", None),
+        auth_success_selector=getattr(site, "auth_success_selector", None),
+        auth_failure_selector=getattr(site, "auth_failure_selector", None),
         actions=site.actions or [],
         loop_count=site.loop_count or 1,
         action_interval_ms=site.action_interval_ms or 0,
@@ -292,6 +296,10 @@ def import_site_script(payload: SiteScriptImportRequest, db: Session = Depends(g
         schedule_time=script_site.schedule_time,
         schedule_interval_minutes=script_site.schedule_interval_minutes,
         schedule_date=script_site.schedule_date,
+        preferred_captcha_strategy_id=script_site.preferred_captcha_strategy_id,
+        auth_check_url=script_site.auth_check_url,
+        auth_success_selector=script_site.auth_success_selector,
+        auth_failure_selector=script_site.auth_failure_selector,
         credentials=encrypt_credentials({}),
         actions=script_site.actions,
         loop_count=script_site.loop_count,
@@ -370,7 +378,10 @@ async def verify_site_auth_state(
     summary = await verify_persistent_auth_state_for_site(
         site_id,
         site.url,
-        check_url=payload.check_url if payload else None,
+        check_url=(payload.check_url if payload and payload.check_url else None)
+        or getattr(site, "auth_check_url", None),
+        success_selector=getattr(site, "auth_success_selector", None),
+        failure_selector=getattr(site, "auth_failure_selector", None),
     )
     return _auth_state_status_payload(summary)
 

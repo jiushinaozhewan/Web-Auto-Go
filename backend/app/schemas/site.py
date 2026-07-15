@@ -27,6 +27,10 @@ class SiteBase(BaseModel):
     schedule_time: str = Field(default="06:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     schedule_interval_minutes: Optional[int] = Field(default=None, ge=1, le=1440)
     schedule_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    preferred_captcha_strategy_id: Optional[str] = Field(default=None, max_length=100)
+    auth_check_url: Optional[str] = Field(default=None, max_length=500)
+    auth_success_selector: Optional[str] = Field(default=None, max_length=1000)
+    auth_failure_selector: Optional[str] = Field(default=None, max_length=1000)
     credentials: Dict[str, Any] = Field(default_factory=dict)
     actions: List[Dict[str, Any]] = Field(default_factory=list)
     loop_count: int = Field(default=1, ge=1, le=100)  # 动作循环次数，1-100
@@ -50,6 +54,10 @@ class SiteUpdate(BaseModel):
     schedule_time: Optional[str] = None
     schedule_interval_minutes: Optional[int] = Field(default=None, ge=1, le=1440)
     schedule_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    preferred_captcha_strategy_id: Optional[str] = Field(default=None, max_length=100)
+    auth_check_url: Optional[str] = Field(default=None, max_length=500)
+    auth_success_selector: Optional[str] = Field(default=None, max_length=1000)
+    auth_failure_selector: Optional[str] = Field(default=None, max_length=1000)
     credentials: Optional[Dict[str, Any]] = None
     actions: Optional[List[Dict[str, Any]]] = None
     loop_count: Optional[int] = Field(default=None, ge=1, le=100)
@@ -78,6 +86,10 @@ class SiteScriptData(BaseModel):
     schedule_time: str = Field(default="06:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     schedule_interval_minutes: Optional[int] = Field(default=None, ge=1, le=1440)
     schedule_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    preferred_captcha_strategy_id: Optional[str] = Field(default=None, max_length=100)
+    auth_check_url: Optional[str] = Field(default=None, max_length=500)
+    auth_success_selector: Optional[str] = Field(default=None, max_length=1000)
+    auth_failure_selector: Optional[str] = Field(default=None, max_length=1000)
     actions: List[Dict[str, Any]] = Field(default_factory=list)
     loop_count: int = Field(default=1, ge=1, le=100)
     action_interval_ms: int = Field(default=0, ge=0, le=600000)

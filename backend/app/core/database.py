@@ -45,6 +45,28 @@ def ensure_sqlite_schema(engine_override=None, database_url: str | None = None):
                 conn.exec_driver_sql("ALTER TABLE sites ADD COLUMN schedule_interval_minutes INTEGER")
             if "schedule_date" not in col_names:
                 conn.exec_driver_sql("ALTER TABLE sites ADD COLUMN schedule_date VARCHAR(10)")
+            if "preferred_captcha_strategy_id" not in col_names:
+                conn.exec_driver_sql("ALTER TABLE sites ADD COLUMN preferred_captcha_strategy_id VARCHAR(100)")
+            if "auth_check_url" not in col_names:
+                conn.exec_driver_sql("ALTER TABLE sites ADD COLUMN auth_check_url VARCHAR(500)")
+            if "auth_success_selector" not in col_names:
+                conn.exec_driver_sql("ALTER TABLE sites ADD COLUMN auth_success_selector VARCHAR(1000)")
+            if "auth_failure_selector" not in col_names:
+                conn.exec_driver_sql("ALTER TABLE sites ADD COLUMN auth_failure_selector VARCHAR(1000)")
+
+            conn.exec_driver_sql(
+                """
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    id INTEGER PRIMARY KEY,
+                    key VARCHAR(100) NOT NULL UNIQUE,
+                    value JSON,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_app_settings_key ON app_settings (key)"
+            )
     except Exception:
         # 迁移失败不应导致服务无法启动（但可能缺少新功能字段）
         pass

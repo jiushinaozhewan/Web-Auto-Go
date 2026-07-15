@@ -232,6 +232,97 @@ def test_business_page_observation_marks_reuse_verification_verified():
     assert result["has_reusable_auth"] is True
 
 
+def test_observation_requires_success_assertion_when_configured():
+    result = executor.auth_reuse_verification_from_observation(
+        final_url="https://example.test/dashboard",
+        login_url="https://example.test/Login",
+        has_login_form=False,
+        has_success_signal=False,
+        success_selector_configured=True,
+    )
+
+    assert result["status"] == "failed"
+    assert result["has_reusable_auth"] is False
+    assert result["reason"] == "未命中登录态成功断言。"
+
+
+def test_observation_marks_failure_assertion_as_failed():
+    result = executor.auth_reuse_verification_from_observation(
+        final_url="https://example.test/dashboard",
+        login_url="https://example.test/Login",
+        has_login_form=False,
+        has_failure_signal=True,
+        failure_selector_configured=True,
+    )
+
+    assert result["status"] == "failed"
+    assert result["has_reusable_auth"] is False
+    assert result["reason"] == "命中登录态失败断言。"
+
+
+class FakeLocator:
+    def __init__(self, count):
+        self._count = count
+
+    async def count(self):
+        return self._count
+
+
+class FakeScope:
+    def __init__(self, matches=None, url="https://example.test/dashboard"):
+        self.matches = matches or {}
+        self.url = url
+
+    def locator(self, selector):
+        return FakeLocator(self.matches.get(selector, 0))
+
+
+class FakePage(FakeScope):
+    def __init__(self, matches=None, frames=None, url="https://example.test/dashboard"):
+        super().__init__(matches, url=url)
+        self.frames = frames or []
+
+
+def test_page_has_login_form_scans_frames():
+    page = FakePage(
+        matches={},
+        frames=[FakeScope({'input[type="password"]': 1}, url="https://login.example.test")],
+    )
+
+    assert asyncio.run(executor.page_has_login_form(page)) is True
+
+
+def test_page_verification_uses_success_and_failure_selectors():
+    success_page = FakePage(
+        matches={},
+        frames=[FakeScope({"text=收件箱": 1})],
+    )
+    failed_page = FakePage(
+        matches={},
+        frames=[FakeScope({"text=请重新登录": 1})],
+    )
+
+    success_result = asyncio.run(
+        executor.auth_reuse_verification_for_page(
+            success_page,
+            login_url="https://example.test/Login",
+            success_selector="text=收件箱",
+        )
+    )
+    failed_result = asyncio.run(
+        executor.auth_reuse_verification_for_page(
+            failed_page,
+            login_url="https://example.test/Login",
+            failure_selector="text=请重新登录",
+        )
+    )
+
+    assert success_result["status"] == "verified"
+    assert success_result["reason"] == "命中登录态成功断言。"
+    assert failed_result["status"] == "failed"
+    assert failed_result["reason"] == "命中登录态失败断言。"
+
+
 def test_persist_session_storage_for_page_writes_current_origin(tmp_path):
     class FakePage:
         async def evaluate(self, script):
@@ -638,6 +729,8 @@ def test_solve_captcha_dom_source_defaults_to_longer_wait_timeout(monkeypatch):
         },
     }
     action_executor = executor.ActionExecutor()
+    logs = []
+    action_executor._log = logs.append
 
     asyncio.run(action_executor._handle_solve_captcha(FakePage(), action, {}))
 
@@ -645,6 +738,8 @@ def test_solve_captcha_dom_source_defaults_to_longer_wait_timeout(monkeypatch):
     assert captured["timeout"] == 15000
     assert captured["request_base64"].startswith("data:image/png;base64,")
     assert action_executor.context_vars["captcha_text"] == "1234"
+    assert any("验证码识别成功，策略: fake-strategy，已写入 captcha_text" in item for item in logs)
+    assert any("验证码识别结果:\n1234" in item for item in logs)
 
 
 def test_solve_captcha_dom_relative_src_falls_back_to_element_screenshot(monkeypatch):

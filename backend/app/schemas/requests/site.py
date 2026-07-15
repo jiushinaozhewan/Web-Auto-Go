@@ -28,6 +28,10 @@ class SiteCreateRequest(BaseModel):
     )
     schedule_interval_minutes: Optional[int] = Field(default=None, ge=1, le=1440)
     schedule_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    preferred_captcha_strategy_id: Optional[str] = Field(default=None, max_length=100)
+    auth_check_url: Optional[str] = Field(default=None, max_length=500)
+    auth_success_selector: Optional[str] = Field(default=None, max_length=1000)
+    auth_failure_selector: Optional[str] = Field(default=None, max_length=1000)
 
     @field_validator("url")
     @classmethod
@@ -57,6 +61,10 @@ class SiteUpdateRequest(BaseModel):
     )
     schedule_interval_minutes: Optional[int] = Field(default=None, ge=1, le=1440)
     schedule_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    preferred_captcha_strategy_id: Optional[str] = Field(default=None, max_length=100)
+    auth_check_url: Optional[str] = Field(default=None, max_length=500)
+    auth_success_selector: Optional[str] = Field(default=None, max_length=1000)
+    auth_failure_selector: Optional[str] = Field(default=None, max_length=1000)
 
     @field_validator("url")
     @classmethod

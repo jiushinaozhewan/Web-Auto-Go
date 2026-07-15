@@ -69,9 +69,11 @@ function getAuthStateDisplay(site: Site) {
   const state = status?.state_status || 'missing';
   if (status?.has_state) {
     return {
-      label: '登录态有效',
+      label: '上次验证通过',
       className: 'bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300',
-      title: status.evidence?.[0] || '已通过登录态复用验证。',
+      title: status.verification_checked_at
+        ? `上次验证时间：${status.verification_checked_at}`
+        : status.evidence?.[0] || '已通过登录态复用验证。',
     };
   }
 

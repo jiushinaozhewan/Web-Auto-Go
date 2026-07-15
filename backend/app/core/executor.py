@@ -19,6 +19,9 @@ from datetime import datetime
 
 from app.core.url_safety import assert_public_http_url
 from app.schemas.captcha import CaptchaMetadata, CaptchaSolveRequest
+from app.core.database import SessionLocal
+from app.services.ai_client import call_openai_compatible_chat
+from app.services.ai_settings_service import add_ai_usage, get_ai_profile_for_execution
 from app.services.captcha import CaptchaSolveError, get_captcha_service
 
 # 全局执行器注册表
@@ -86,6 +89,11 @@ def _load_json_file(path: str | None) -> Any:
 AUTH_LOCAL_STORAGE_KEY_PATTERN = re.compile(
     r"(token|session|auth|jwt|access|refresh|ticket|sid)",
     re.I,
+)
+LOGIN_FORM_SELECTORS = (
+    'input[type="password"]',
+    'input[name="password"]',
+    'input[autocomplete="current-password"]',
 )
 
 
@@ -155,6 +163,10 @@ def auth_reuse_verification_from_observation(
     final_url: str | None,
     login_url: str | None = None,
     has_login_form: bool = False,
+    has_success_signal: bool | None = None,
+    has_failure_signal: bool = False,
+    success_selector_configured: bool = False,
+    failure_selector_configured: bool = False,
 ) -> Dict[str, Any]:
     final_url_text = str(final_url or "")
     login_url_text = str(login_url or "")
@@ -171,12 +183,35 @@ def auth_reuse_verification_from_observation(
         )
     )
 
+    if failure_selector_configured and has_failure_signal:
+        return {
+            "status": "failed",
+            "has_reusable_auth": False,
+            "final_url": final_url_text,
+            "reason": "命中登录态失败断言。",
+        }
+
     if has_login_form or looks_like_login_url:
         return {
             "status": "failed",
             "has_reusable_auth": False,
             "final_url": final_url_text,
             "reason": "复用后仍停留在登录页或检测到登录表单。",
+        }
+
+    if success_selector_configured:
+        if has_success_signal:
+            return {
+                "status": "verified",
+                "has_reusable_auth": True,
+                "final_url": final_url_text,
+                "reason": "命中登录态成功断言。",
+            }
+        return {
+            "status": "failed",
+            "has_reusable_auth": False,
+            "final_url": final_url_text,
+            "reason": "未命中登录态成功断言。",
         }
 
     if final_url_text:
@@ -460,26 +495,74 @@ def write_persistent_auth_verification(
     return persistent_auth_state_summary(site_id, expected_url=expected_url)
 
 
-async def page_has_login_form(page: Page | None) -> bool:
+def _normalized_optional_text(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _page_and_frames(page: Page | None) -> List[Any]:
     if page is None:
+        return []
+    scopes: List[Any] = [page]
+    try:
+        scopes.extend(list(getattr(page, "frames", []) or []))
+    except Exception:
+        pass
+    return scopes
+
+
+async def page_has_selector(page: Page | None, selector: str | None) -> bool:
+    selector_text = _normalized_optional_text(selector)
+    if not selector_text:
         return False
-    for selector in (
-        'input[type="password"]',
-        'input[name="password"]',
-        'input[autocomplete="current-password"]',
-    ):
+    for scope in _page_and_frames(page):
         try:
-            if await page.locator(selector).count() > 0:
+            if await scope.locator(selector_text).count() > 0:
                 return True
         except Exception:
             continue
     return False
 
 
+async def page_has_login_form(page: Page | None) -> bool:
+    for selector in LOGIN_FORM_SELECTORS:
+        if await page_has_selector(page, selector):
+            return True
+    return False
+
+
+async def auth_reuse_verification_for_page(
+    page: Page | None,
+    login_url: str | None = None,
+    success_selector: str | None = None,
+    failure_selector: str | None = None,
+) -> Dict[str, Any]:
+    success_selector_text = _normalized_optional_text(success_selector)
+    failure_selector_text = _normalized_optional_text(failure_selector)
+    return auth_reuse_verification_from_observation(
+        final_url=getattr(page, "url", "") if page is not None else "",
+        login_url=login_url,
+        has_login_form=await page_has_login_form(page),
+        has_success_signal=(
+            await page_has_selector(page, success_selector_text)
+            if success_selector_text
+            else None
+        ),
+        has_failure_signal=(
+            await page_has_selector(page, failure_selector_text)
+            if failure_selector_text
+            else False
+        ),
+        success_selector_configured=bool(success_selector_text),
+        failure_selector_configured=bool(failure_selector_text),
+    )
+
+
 async def verify_persistent_auth_state_for_site(
     site_id: int,
     url: str,
     check_url: str | None = None,
+    success_selector: str | None = None,
+    failure_selector: str | None = None,
     timeout_ms: int = 30000,
 ) -> Dict[str, Any]:
     login_url = str(url or "").strip()
@@ -493,6 +576,8 @@ async def verify_persistent_auth_state_for_site(
             site_id,
             login_url,
             target_url,
+            success_selector=success_selector,
+            failure_selector=failure_selector,
             timeout_ms=timeout_ms,
         )
 
@@ -501,6 +586,8 @@ async def _verify_persistent_auth_state_for_site_unlocked(
     site_id: int,
     login_url: str,
     target_url: str,
+    success_selector: str | None = None,
+    failure_selector: str | None = None,
     timeout_ms: int = 30000,
 ) -> Dict[str, Any]:
     state_path = persistent_auth_state_path_for_site(site_id)
@@ -533,17 +620,19 @@ async def _verify_persistent_auth_state_for_site_unlocked(
             await page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 5000))
         except Exception:
             pass
-        verification = auth_reuse_verification_from_observation(
-            final_url=getattr(page, "url", ""),
+        verification = await auth_reuse_verification_for_page(
+            page,
             login_url=login_url,
-            has_login_form=await page_has_login_form(page),
+            success_selector=success_selector,
+            failure_selector=failure_selector,
         )
     except Exception as exc:
         if page is not None:
-            observed = auth_reuse_verification_from_observation(
-                final_url=getattr(page, "url", ""),
+            observed = await auth_reuse_verification_for_page(
+                page,
                 login_url=login_url,
-                has_login_form=await page_has_login_form(page),
+                success_selector=success_selector,
+                failure_selector=failure_selector,
             )
             if observed.get("status") == "failed":
                 verification = observed
@@ -1368,10 +1457,11 @@ class ActionExecutor:
                                 if session_count > 0:
                                     log(f"🔐 已保存 Session Storage 快照（items={session_count}）")
                             await context.storage_state(path=storage_state_path)
-                            verification = auth_reuse_verification_from_observation(
-                                final_url=getattr(page, "url", "") if page is not None else "",
+                            verification = await auth_reuse_verification_for_page(
+                                page,
                                 login_url=str(site_config.get("url") or ""),
-                                has_login_form=await self._page_has_login_form(page),
+                                success_selector=site_config.get("auth_success_selector"),
+                                failure_selector=site_config.get("auth_failure_selector"),
                             )
                             summary = _storage_state_summary_from_file(
                                 storage_state_path,
@@ -1424,10 +1514,11 @@ class ActionExecutor:
 
                     elif storage_state_path and context is not None and result.get("status") == "error" and page is not None:
                         try:
-                            verification = auth_reuse_verification_from_observation(
-                                final_url=getattr(page, "url", ""),
+                            verification = await auth_reuse_verification_for_page(
+                                page,
                                 login_url=str(site_config.get("url") or ""),
-                                has_login_form=await self._page_has_login_form(page),
+                                success_selector=site_config.get("auth_success_selector"),
+                                failure_selector=site_config.get("auth_failure_selector"),
                             )
                             if verification.get("status") == "failed":
                                 write_persistent_auth_verification(
@@ -3071,6 +3162,84 @@ class ActionExecutor:
             payload.update(self._resolve_obj(extra, credentials))
         self._append_execution_result(payload)
 
+    async def _execute_ai_interaction(self, action: Dict[str, Any], credentials: Dict[str, Any]) -> None:
+        profile_id = str(action.get("ai_profile") or action.get("profile") or "online_light")
+        prompt = self._resolve_template(action.get("prompt") or "", credentials)
+        system_prompt = self._resolve_template(action.get("system_prompt") or "", credentials)
+        save_as = str(action.get("save_as") or "ai_response").strip() or "ai_response"
+        timeout_ms = int(action.get("timeout") or action.get("timeout_ms") or 30000)
+        action_token_limit = int(action.get("token_limit") or action.get("max_tokens") or 0)
+        temperature = action.get("temperature")
+        if temperature in ("", None):
+            temperature = None
+
+        db = SessionLocal()
+        try:
+            profile = get_ai_profile_for_execution(db, profile_id)
+            if not profile.get("enabled"):
+                raise ValueError(f"AI 模型配置未启用: {profile_id}")
+
+            token_limit_total = profile.get("token_limit_total")
+            token_used_total = int(profile.get("token_used_total") or 0)
+            remaining_tokens = None
+            if token_limit_total:
+                remaining_tokens = int(token_limit_total) - token_used_total
+                if remaining_tokens <= 0:
+                    raise ValueError(f"AI 模型配置 {profile.get('label') or profile_id} 已达到 token 总上限")
+
+            max_tokens = action_token_limit if action_token_limit > 0 else None
+            if remaining_tokens is not None:
+                max_tokens = min(max_tokens or remaining_tokens, remaining_tokens)
+
+            log = getattr(self, "_log", lambda message: None)
+            log(f"🤖 AI 模型: {profile.get('label') or profile_id} / {profile.get('model_name') or '未命名模型'}")
+            if system_prompt.strip():
+                log(f"🧭 AI 系统提示词:\n{system_prompt}")
+            log(f"📝 AI 提交提示词:\n{prompt}")
+
+            result = await call_openai_compatible_chat(
+                api_base_url=str(profile.get("api_base_url") or ""),
+                api_key=str(profile.get("api_key") or ""),
+                model_name=str(profile.get("model_name") or ""),
+                prompt=prompt,
+                system_prompt=system_prompt,
+                timeout_ms=timeout_ms,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
+            text = str(result.get("text") or "")
+            if bool(action.get("fail_on_empty", True)) and not text.strip():
+                raise ValueError("AI 返回内容为空")
+
+            self.context_vars[save_as] = text
+            self.context_vars[f"{save_as}_usage"] = result.get("usage") or {}
+            self.context_vars["__last_ai_response__"] = text
+            log(f"💬 AI 返回结果:\n{text}")
+
+            used_tokens = int(result.get("total_tokens") or 0)
+            token_used_total = 0
+            if used_tokens > 0:
+                token_used_total = add_ai_usage(db, profile_id, used_tokens)
+                log(f"🔢 AI Token 用量: 本次 {used_tokens}，累计 {token_used_total}")
+
+            if bool(action.get("as_result", True)):
+                self._append_execution_result(
+                    {
+                        "type": "ai_interaction",
+                        "label": self._resolve_template(
+                            action.get("result_label") or action.get("action_name") or "AI 交互",
+                            credentials,
+                        ),
+                        "value": text,
+                        "profile_id": profile_id,
+                        "model_name": profile.get("model_name") or "",
+                        "used_tokens": used_tokens,
+                        "extracted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                )
+        finally:
+            db.close()
+
     def _parse_hex_color(self, value: Any) -> tuple[int, int, int]:
         text = str(value or "").strip()
         if text.startswith("#"):
@@ -4637,6 +4806,10 @@ class ActionExecutor:
 
             return page
 
+        elif action_type == "ai_interaction":
+            await self._execute_ai_interaction(action, credentials)
+            return page
+
         elif action_type == "solve_captcha":
             await self._handle_solve_captcha(page, action, credentials)
             return page
@@ -4968,16 +5141,21 @@ class ActionExecutor:
             raise ValueError(f"验证码识别失败：{response.error or 'unknown'}")
 
         save_key = (action.get("save_as") or "captcha_text").strip() or "captcha_text"
+        log = getattr(self, "_log", lambda message: None)
+        used_strategy = getattr(response, "used_strategy", None) or action.get("strategy_id") or "unknown"
         if response.result_text is not None:
             self.context_vars[save_key] = response.result_text
-            try:
-                getattr(self, "_log")(f"🔐 验证码识别成功，已写入 {save_key}")
-            except Exception:
-                pass
+            log(f"🔐 验证码识别成功，策略: {used_strategy}，已写入 {save_key}")
+            log(f"🧩 验证码识别结果:\n{response.result_text}")
         elif response.click_points is not None:
-            self.context_vars[save_key] = [point.model_dump() for point in response.click_points]
+            points = [point.model_dump() for point in response.click_points]
+            self.context_vars[save_key] = points
+            log(f"🔐 验证码识别成功，策略: {used_strategy}，已写入 {save_key}")
+            log(f"🧩 验证码点击点:\n{json.dumps(points, ensure_ascii=False)}")
         elif response.slider_offset is not None:
             self.context_vars[save_key] = response.slider_offset
+            log(f"🔐 验证码识别成功，策略: {used_strategy}，已写入 {save_key}")
+            log(f"🧩 验证码滑块偏移: {response.slider_offset}")
 
 
 def register_executor(site_id: int, executor: ActionExecutor):

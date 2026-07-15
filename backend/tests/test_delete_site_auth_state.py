@@ -207,8 +207,14 @@ def test_verify_site_auth_state_returns_sanitized_status(monkeypatch):
     db = FakeDB(site)
     calls = []
 
-    async def fake_verify(site_id, url, check_url=None):
-        calls.append((site_id, url, check_url))
+    async def fake_verify(
+        site_id,
+        url,
+        check_url=None,
+        success_selector=None,
+        failure_selector=None,
+    ):
+        calls.append((site_id, url, check_url, success_selector, failure_selector))
         return {
             "has_state": True,
             "has_auth_signal": True,
@@ -229,7 +235,7 @@ def test_verify_site_auth_state_returns_sanitized_status(monkeypatch):
 
     result = asyncio.run(sites_api.verify_site_auth_state(42, db=db))
 
-    assert calls == [(42, "https://example.test/Login", None)]
+    assert calls == [(42, "https://example.test/Login", None, None, None)]
     assert result["state_status"] == "failed"
     assert result["has_state"] is False
     assert result["has_state_file"] is True

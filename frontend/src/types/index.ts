@@ -77,6 +77,10 @@ export interface Site {
   schedule_time: string;
   schedule_interval_minutes?: number | null;
   schedule_date?: string | null;
+  preferred_captcha_strategy_id?: string | null;
+  auth_check_url?: string | null;
+  auth_success_selector?: string | null;
+  auth_failure_selector?: string | null;
   credentials: Record<string, any>;
   has_credentials?: boolean;
   auth_state_status?: {
@@ -192,4 +196,23 @@ export interface CaptchaStrategyInfo {
   name: string;
   description?: string | null;
   supported_types: string[];
+}
+
+export type AIProfileId = 'local' | 'online_light' | 'online_multimodal';
+
+export interface AIModelProfile {
+  id: AIProfileId;
+  label: string;
+  description: string;
+  enabled: boolean;
+  model_name: string;
+  api_base_url: string;
+  api_key: string;
+  has_api_key: boolean;
+  token_limit_total?: number | null;
+  token_used_total: number;
+}
+
+export interface AISettings {
+  profiles: AIModelProfile[];
 }

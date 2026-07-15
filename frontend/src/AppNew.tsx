@@ -10,6 +10,7 @@ import { queryClient } from '@/lib/query-client';
 import { HomePage } from '@/pages/HomePage';
 import { SitesPageNew } from '@/pages/SitesPageNew';
 import { LogsPageNew } from '@/pages/LogsPageNew';
+import { SettingsPage } from '@/pages/SettingsPage';
 import { Toaster } from '@/components/ui/sonner';
 
 function App() {
@@ -23,7 +24,7 @@ function App() {
                 <Route path="/" element={<HomePage />} />
                 <Route path="/sites" element={<SitesPageNew />} />
                 <Route path="/logs" element={<LogsPageNew />} />
-                <Route path="/settings" element={<div className="p-6">设置页面（待开发）</div>} />
+                <Route path="/settings" element={<SettingsPage />} />
               </Routes>
             </AppLayout>
           </BrowserRouter>

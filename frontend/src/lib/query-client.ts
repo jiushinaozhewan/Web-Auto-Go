@@ -59,4 +59,8 @@ export const queryKeys = {
   captcha: {
     strategies: ['captcha', 'strategies'] as const,
   },
+
+  settings: {
+    ai: ['settings', 'ai'] as const,
+  },
 } as const;

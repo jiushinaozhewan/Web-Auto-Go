@@ -15,6 +15,7 @@ import { Textarea } from '@/components/ui/textarea';
 import {
   ChevronDown,
   ChevronUp,
+  Bot,
   Clock,
   Database,
   GitBranch,
@@ -38,6 +39,7 @@ import type { LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Action } from '@/types';
 import { CAPTCHA_ACTION_TIMEOUT_MS } from '@/lib/action-defaults';
+import { useCaptchaStrategies } from '@/hooks/use-captcha';
 
 interface ActionFlowEditorDialogProps {
   open: boolean;
@@ -92,6 +94,7 @@ const BUILTIN_ACTION_TYPES: ActionTypeDefinition[] = [
   { value: 'extract_storage', label: '提取存储', icon: Database },
   { value: 'set_header', label: '设置请求头', icon: Settings },
   { value: 'api_request', label: 'API 请求', icon: Globe },
+  { value: 'ai_interaction', label: 'AI 交互', icon: Bot },
   { value: 'pick', label: '元素拾取', icon: MousePointer },
   { value: 'solve_captcha', label: '识别验证码', icon: ScanText },
   { value: 'find_colors', label: '多点找色', icon: ScanText },
@@ -104,6 +107,12 @@ const BUILTIN_ACTION_TYPES: ActionTypeDefinition[] = [
 const STRUCTURE_ACTION_TYPES: ActionTypeDefinition[] = [
   { value: 'group', label: '步骤循环', icon: Repeat2 },
   { value: 'if', label: '条件分支', icon: GitBranch },
+];
+
+const AI_PROFILE_OPTIONS = [
+  { value: 'local', label: '本地模型' },
+  { value: 'online_light', label: '联网轻量级模型' },
+  { value: 'online_multimodal', label: '联网多模态模型' },
 ];
 
 function isCustomActionType(type: string) {
@@ -225,6 +234,21 @@ function createAction(type: string = 'click', customActionTypes: CustomActionDef
       return { type, name: '', value: '' };
     case 'api_request':
       return { type, method: 'GET', url: '', headers: {}, body: {} };
+    case 'ai_interaction':
+      return {
+        type,
+        action_name: 'AI 交互',
+        ai_profile: 'online_light',
+        prompt: '',
+        system_prompt: '',
+        save_as: 'ai_response',
+        token_limit: 1000,
+        timeout: 30000,
+        temperature: 0.2,
+        as_result: true,
+        result_label: 'AI 返回',
+        fail_on_empty: true,
+      };
     case 'pick':
       return { type, duration: 10 * 60 * 1000 };
     case 'solve_captcha':
@@ -457,8 +481,10 @@ function actionSummary(action: Action): string {
       return `${compactValue(action.name, '未设置 Header')} = ${compactValue(action.value, '未设置值')}`;
     case 'api_request':
       return `${action.method || 'GET'} ${compactValue(action.url, '未设置 URL')}`;
+    case 'ai_interaction':
+      return `${action.ai_profile || 'online_light'} → ${action.save_as || 'ai_response'}`;
     case 'solve_captcha':
-      return `${action.source?.mode || 'dom'} → ${action.save_as || 'captcha_text'}`;
+      return `${action.strategy_id || '自动选择'} / ${action.source?.mode || 'dom'} → ${action.save_as || 'captcha_text'}`;
     case 'find_colors':
       return `${coerceColorPoints(action.points).length} 点，${action.match_mode === 'any' ? '任一点匹配' : '全部匹配'} → ${action.save_as || 'color_match'}`;
     case 'for_each':
@@ -501,6 +527,7 @@ export function ActionFlowEditorDialog({
   const [customActionTypes, setCustomActionTypes] = useState<CustomActionDefinition[]>([]);
   const [customActionName, setCustomActionName] = useState('');
   const [saving, setSaving] = useState(false);
+  const { data: captchaStrategies = [], isLoading: captchaStrategiesLoading } = useCaptchaStrategies();
 
   useEffect(() => {
     if (open) {
@@ -1073,6 +1100,127 @@ export function ActionFlowEditorDialog({
           </div>
         )}
 
+        {action.type === 'ai_interaction' && (
+          <div className="space-y-4">
+            <div className="grid gap-4 sm:grid-cols-3">
+              <div className="space-y-2">
+                <Label>使用模型档案</Label>
+                <select
+                  value={action.ai_profile || 'online_light'}
+                  onChange={(event) => setField('ai_profile', event.target.value)}
+                  className={SELECT_CLASS}
+                >
+                  {AI_PROFILE_OPTIONS.map((item) => (
+                    <option key={item.value} value={item.value}>
+                      {item.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-2">
+                <Label>保存返回到变量</Label>
+                <Input
+                  value={action.save_as || 'ai_response'}
+                  onChange={(event) => setField('save_as', event.target.value)}
+                  placeholder="ai_response"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label>结果名称</Label>
+                <Input
+                  value={action.result_label || ''}
+                  onChange={(event) => setField('result_label', event.target.value)}
+                  placeholder="AI 返回"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label>提示词</Label>
+              <Textarea
+                value={action.prompt || ''}
+                onChange={(event) => setField('prompt', event.target.value)}
+                rows={7}
+                className="font-mono"
+                placeholder={'可以使用变量，例如：请根据 ${username} 和 ${captcha_text} 生成下一步操作建议。'}
+              />
+            </div>
+
+            <div className="space-y-2">
+              <Label>系统提示词（可选）</Label>
+              <Textarea
+                value={action.system_prompt || ''}
+                onChange={(event) => setField('system_prompt', event.target.value)}
+                rows={3}
+                className="font-mono"
+                placeholder="例如：你是一个只返回 JSON 的网页自动化助手。"
+              />
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-3">
+              <div className="space-y-2">
+                <Label>本动作 Token 上限</Label>
+                <Input
+                  type="number"
+                  min={1}
+                  value={action.token_limit || ''}
+                  onChange={(event) => setField('token_limit', parseInt(event.target.value) || undefined)}
+                  placeholder="1000"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label>超时（毫秒）</Label>
+                <Input
+                  type="number"
+                  min={1000}
+                  step={1000}
+                  value={action.timeout || ''}
+                  onChange={(event) => setField('timeout', parseInt(event.target.value) || undefined)}
+                  placeholder="30000"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label>温度</Label>
+                <Input
+                  type="number"
+                  min={0}
+                  max={2}
+                  step={0.1}
+                  value={action.temperature ?? ''}
+                  onChange={(event) =>
+                    setField(
+                      'temperature',
+                      event.target.value === '' ? undefined : Number(event.target.value),
+                    )
+                  }
+                  placeholder="0.2"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={action.as_result !== false}
+                  onChange={(event) => setField('as_result', event.target.checked)}
+                  className="h-4 w-4 rounded border-input"
+                />
+                写入执行结果
+              </label>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={action.fail_on_empty !== false}
+                  onChange={(event) => setField('fail_on_empty', event.target.checked)}
+                  className="h-4 w-4 rounded border-input"
+                />
+                空响应视为失败
+              </label>
+            </div>
+          </div>
+        )}
+
         {action.type === 'find_colors' && (
           <div className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-3">
@@ -1528,6 +1676,44 @@ export function ActionFlowEditorDialog({
           <div className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">
+                <Label>主识别方案</Label>
+                <select
+                  value={action.strategy_id || ''}
+                  onChange={(event) => setField('strategy_id', event.target.value || undefined)}
+                  className={SELECT_CLASS}
+                >
+                  <option value="">自动选择</option>
+                  {captchaStrategies.map((strategy) => (
+                    <option key={strategy.id} value={strategy.id}>
+                      {strategy.name}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-xs text-muted-foreground">
+                  {captchaStrategiesLoading
+                    ? '识别方案加载中...'
+                    : action.strategy_id
+                      ? `当前动作固定使用：${captchaStrategies.find((item) => item.id === action.strategy_id)?.name || action.strategy_id}`
+                      : '未固定时会按后端策略顺序尝试。'}
+                </p>
+              </div>
+              <div className="space-y-2">
+                <Label>备用方案（逗号分隔）</Label>
+                <Input
+                  value={(action.fallback_strategies || []).join(', ')}
+                  onChange={(event) =>
+                    setField(
+                      'fallback_strategies',
+                      event.target.value
+                        .split(',')
+                        .map((id) => id.trim())
+                        .filter(Boolean),
+                    )
+                  }
+                  placeholder="例如：dddocr-text, manual-review"
+                />
+              </div>
+              <div className="space-y-2">
                 <Label>图片来源</Label>
                 <select
                   value={action.source?.mode || 'dom'}
@@ -1592,6 +1778,15 @@ export function ActionFlowEditorDialog({
                 />
               </div>
             )}
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={action.allow_manual !== false}
+                onChange={(event) => setField('allow_manual', event.target.checked)}
+                className="h-4 w-4 rounded border-input"
+              />
+              允许人工复核
+            </label>
           </div>
         )}
 

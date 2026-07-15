@@ -15,6 +15,10 @@ class Site(Base):
     schedule_time = Column(String(10), default="06:00")
     schedule_interval_minutes = Column(Integer, nullable=True)
     schedule_date = Column(String(10), nullable=True)
+    preferred_captcha_strategy_id = Column(String(100), nullable=True)
+    auth_check_url = Column(String(500), nullable=True)
+    auth_success_selector = Column(String(1000), nullable=True)
+    auth_failure_selector = Column(String(1000), nullable=True)
     credentials = Column(JSON, default=dict)
     actions = Column(JSON, default=list)
     loop_count = Column(Integer, default=1)  # 动作循环次数
@@ -60,3 +64,11 @@ class CaptchaManualTask(Base):
     payload = Column(JSON, default=dict)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     resolved_at = Column(DateTime(timezone=True), nullable=True)
+
+class AppSetting(Base):
+    __tablename__ = "app_settings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    key = Column(String(100), unique=True, nullable=False, index=True)
+    value = Column(JSON, default=dict)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

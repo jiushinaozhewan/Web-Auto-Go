@@ -45,6 +45,46 @@ type PickPreview = { label: string; value: string; at: string };
 const MAX_PICK_MINUTES = 120;
 const ACTION_TEST_TIMEOUT_MS = 12000;
 
+export type CaptchaStrategySelectionSource = 'none' | 'auto' | 'site_preferred' | 'user';
+
+export function resolveCaptchaStrategySelection({
+  currentId,
+  source,
+  preferredId,
+  options,
+}: {
+  currentId: string;
+  source: CaptchaStrategySelectionSource;
+  preferredId: string;
+  options: CaptchaStrategyInfo[];
+}): { id: string; source: CaptchaStrategySelectionSource } {
+  const sitePreferred = options.find((item) => item.id === preferredId);
+  const hasCurrent = Boolean(currentId && options.some((item) => item.id === currentId));
+
+  if (sitePreferred && source !== 'user' && currentId !== sitePreferred.id) {
+    return { id: sitePreferred.id, source: 'site_preferred' };
+  }
+
+  if (hasCurrent) {
+    return {
+      id: currentId,
+      source:
+        source === 'none' && currentId === sitePreferred?.id
+          ? 'site_preferred'
+          : source === 'none'
+            ? 'auto'
+            : source,
+    };
+  }
+
+  if (sitePreferred && source !== 'user') {
+    return { id: sitePreferred.id, source: 'site_preferred' };
+  }
+
+  const fallback = options.find((item) => item.id !== 'manual-review') || options[0];
+  return fallback ? { id: fallback.id, source: 'auto' } : { id: '', source: 'none' };
+}
+
 function formatStatusText(status: string) {
   if (status === 'success') return 'success';
   if (status === 'cancelled') return 'cancelled';
@@ -147,6 +187,7 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
     () => captchaStrategiesData ?? [],
     [captchaStrategiesData],
   );
+  const preferredCaptchaStrategyId = site?.preferred_captcha_strategy_id || '';
 
   const endRef = useRef(false);
   const actionTestAbortRef = useRef<AbortController | null>(null);
@@ -172,6 +213,8 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
     Record<number, { status: 'success' | 'error'; message: string; downloadUrl?: string }>
   >({});
   const [actionTestDurations, setActionTestDurations] = useState<Record<number, number>>({});
+  const [strategySelectionSource, setStrategySelectionSource] =
+    useState<CaptchaStrategySelectionSource>('none');
 
   // 原版：可清除 pickResult（例如添加 click/fill/wait 后）
   const [localPickResult, setLocalPickResult] = useState<any>(null);
@@ -241,19 +284,20 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
     setLiveExecutionResult(null);
     setLocalPickResult(null);
     setSwitchToPopup(false);
-    setSelectedStrategyId('');
+    setSelectedStrategyId(preferredCaptchaStrategyId);
+    setStrategySelectionSource(preferredCaptchaStrategyId ? 'site_preferred' : 'none');
     setFallbackStrategiesInput('');
     setStrategyTestResults({});
-      setCaptchaSaveKey('captcha_text');
-      setAllowManualCaptcha(true);
-      setActionTestResults({});
-      setActionTestDurations({});
-      setTestingActionIndex(null);
+    setCaptchaSaveKey('captcha_text');
+    setAllowManualCaptcha(true);
+    setActionTestResults({});
+    setActionTestDurations({});
+    setTestingActionIndex(null);
 
-      startPick();
+    startPick();
 
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, siteId]);
+  }, [open, preferredCaptchaStrategyId, siteId]);
 
   // 同步 pick_result 到本地状态（便于“添加后清空”不影响 hook 内部）
   useEffect(() => {
@@ -266,11 +310,13 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
       setFallbackStrategiesInput('');
       setCaptchaSaveKey('captcha_text');
       setAllowManualCaptcha(true);
+      setSelectedStrategyId(preferredCaptchaStrategyId);
+      setStrategySelectionSource(preferredCaptchaStrategyId ? 'site_preferred' : 'none');
       setActionTestResults({});
       setActionTestDurations({});
       setTestingActionIndex(null);
     }
-  }, [pick.pickResult]);
+  }, [pick.pickResult, preferredCaptchaStrategyId]);
 
   const buildPickedAction = useCallback(
     (action: any): Action => {
@@ -305,15 +351,16 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
   }, []);
 
   useEffect(() => {
-    if (selectedStrategyId) return;
     if (!strategyOptions.length) return;
-    const preferred =
-      strategyOptions.find((item: CaptchaStrategyInfo) => item.id !== 'manual-review') ||
-      strategyOptions[0];
-    if (preferred) {
-      setSelectedStrategyId(preferred.id);
-    }
-  }, [strategyOptions, selectedStrategyId]);
+    const next = resolveCaptchaStrategySelection({
+      currentId: selectedStrategyId,
+      source: strategySelectionSource,
+      preferredId: preferredCaptchaStrategyId,
+      options: strategyOptions,
+    });
+    if (next.id !== selectedStrategyId) setSelectedStrategyId(next.id);
+    if (next.source !== strategySelectionSource) setStrategySelectionSource(next.source);
+  }, [preferredCaptchaStrategyId, strategyOptions, selectedStrategyId, strategySelectionSource]);
 
   const handleAddPickedAction = async (action: any, index: number) => {
     if (!siteId) return;
@@ -498,6 +545,7 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
         setStrategyTestResults((prev) => ({ ...prev, [strategyId]: response }));
         if (response.success) {
           setSelectedStrategyId(strategyId);
+          setStrategySelectionSource('user');
           toast.success(
             `策略 ${strategyId} 识别成功：${response.result_text || '（无文本结果）'}`,
           );
@@ -809,7 +857,10 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
                                 size="sm"
                                 className="w-full sm:w-auto"
                                 variant={selectedStrategyId === strategy.id ? 'default' : 'outline'}
-                                onClick={() => setSelectedStrategyId(strategy.id)}
+                                onClick={() => {
+                                  setSelectedStrategyId(strategy.id);
+                                  setStrategySelectionSource('user');
+                                }}
                               >
                                 {selectedStrategyId === strategy.id ? '已选择' : '设为主策略'}
                               </Button>

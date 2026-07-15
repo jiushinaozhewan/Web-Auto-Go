@@ -6,6 +6,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ActionFlowEditorDialog } from './ActionFlowEditorDialog';
 import type { Action } from '@/types';
 
+vi.mock('@/hooks/use-captcha', () => ({
+  useCaptchaStrategies: () => ({
+    data: [
+      { id: 'manual-review', name: 'Manual Review', supported_types: [] },
+      { id: 'dddocr-text', name: 'DddOCR', supported_types: ['text'] },
+      { id: 'paddle-general', name: 'PaddleOCR', supported_types: ['text'] },
+    ],
+    isLoading: false,
+  }),
+}));
+
 afterEach(() => {
   cleanup();
 });

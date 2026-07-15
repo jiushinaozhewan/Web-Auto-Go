@@ -103,6 +103,10 @@ class SiteService:
             "schedule_time": request.schedule_time,
             "schedule_interval_minutes": request.schedule_interval_minutes,
             "schedule_date": request.schedule_date,
+            "preferred_captcha_strategy_id": request.preferred_captcha_strategy_id,
+            "auth_check_url": request.auth_check_url,
+            "auth_success_selector": request.auth_success_selector,
+            "auth_failure_selector": request.auth_failure_selector,
         })
 
         self.db.commit()
@@ -304,7 +308,7 @@ class SiteService:
                 "pick", "extract", "extract_storage", "set_header",
                 "api_request", "solve_captcha", "group", "if",
                 "for_each", "assert", "record_failure", "record_result",
-                "find_colors",
+                "find_colors", "ai_interaction",
             ]:
                 raise InvalidSiteConfigError(
                     f"Invalid action type: {action_type}",
@@ -338,6 +342,12 @@ class SiteService:
                             raise InvalidSiteConfigError(
                                 f"{action_path} (find_colors) point {point_index} missing '{field}'"
                             )
+
+            if action_type == "ai_interaction":
+                if not str(action.get("prompt") or "").strip():
+                    raise InvalidSiteConfigError(f"{action_path} (ai_interaction) missing 'prompt'")
+                if not str(action.get("save_as") or "").strip():
+                    raise InvalidSiteConfigError(f"{action_path} (ai_interaction) missing 'save_as'")
 
             if is_custom_action:
                 if "actions" not in action or not isinstance(action.get("actions"), list):

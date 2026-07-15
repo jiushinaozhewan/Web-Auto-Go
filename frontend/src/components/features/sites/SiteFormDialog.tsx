@@ -25,6 +25,7 @@ import {
   COMMON_CREDENTIAL_FIELDS,
   credentialsToFieldValues,
 } from '@/lib/credential-fields';
+import { useCaptchaStrategies } from '@/hooks/use-captcha';
 import { detectAuthCapability, formatAuthMethod } from '@/lib/auth-capability-detector';
 import { probeAuthCapabilities } from '@/lib/auth-capability-probe';
 import type { AuthProbeEvidence } from '@/lib/auth-capability-detector';
@@ -33,7 +34,7 @@ function describeAuthStateStatus(site?: Site | null): string | null {
   if (!site?.keep_logged_in) return null;
 
   const status = site.auth_state_status;
-  if (status?.has_state) return '当前登录态已验证可复用。';
+  if (status?.has_state) return '上次登录态复验通过。';
 
   const state = status?.state_status || 'missing';
   if (state === 'failed') {
@@ -53,6 +54,20 @@ const scheduleIntervalSchema = z.preprocess(
   z.coerce.number().int('请输入整数分钟').min(1, '最少 1 分钟').max(1440, '最多 1440 分钟').optional(),
 );
 
+const optionalUrlSchema = z.string().optional().refine(
+  (value) => {
+    const text = (value || '').trim();
+    if (!text) return true;
+    try {
+      new URL(text);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  { message: '请输入有效的 URL' },
+);
+
 // Zod schema for form validation
 const siteFormSchema = z.object({
   name: z.string().min(1, '请输入网站名称'),
@@ -64,6 +79,10 @@ const siteFormSchema = z.object({
   schedule_date: z.string().optional(),
   enabled: z.boolean().default(true),
   keep_logged_in: z.boolean().default(false),
+  preferred_captcha_strategy_id: z.string().optional(),
+  auth_check_url: optionalUrlSchema,
+  auth_success_selector: z.string().max(1000, '最多 1000 个字符').optional(),
+  auth_failure_selector: z.string().max(1000, '最多 1000 个字符').optional(),
   username: z.string().optional(),
   password: z.string().optional(),
   actions: z.string().refine(
@@ -106,6 +125,7 @@ interface SiteFormDialogProps {
 export function SiteFormDialog({ open, site, onOpenChange, onSubmit }: SiteFormDialogProps) {
   const [authProbe, setAuthProbe] = useState<AuthProbeEvidence | null>(null);
   const [authProbeStatus, setAuthProbeStatus] = useState<'idle' | 'loading' | 'error'>('idle');
+  const { data: captchaStrategies = [] } = useCaptchaStrategies();
   const {
     register,
     handleSubmit,
@@ -124,6 +144,10 @@ export function SiteFormDialog({ open, site, onOpenChange, onSubmit }: SiteFormD
       schedule_date: '',
       enabled: true,
       keep_logged_in: false,
+      preferred_captcha_strategy_id: '',
+      auth_check_url: '',
+      auth_success_selector: '',
+      auth_failure_selector: '',
       username: '',
       password: '',
       actions: '[]',
@@ -143,6 +167,10 @@ export function SiteFormDialog({ open, site, onOpenChange, onSubmit }: SiteFormD
         schedule_date: site.schedule_date || '',
         enabled: site.enabled,
         keep_logged_in: Boolean(site.keep_logged_in),
+        preferred_captcha_strategy_id: site.preferred_captcha_strategy_id || '',
+        auth_check_url: site.auth_check_url || '',
+        auth_success_selector: site.auth_success_selector || '',
+        auth_failure_selector: site.auth_failure_selector || '',
         ...credentialsToFieldValues(site.credentials || {}),
         actions: JSON.stringify(site.actions || [], null, 2),
       });
@@ -157,6 +185,10 @@ export function SiteFormDialog({ open, site, onOpenChange, onSubmit }: SiteFormD
         schedule_date: '',
         enabled: true,
         keep_logged_in: false,
+        preferred_captcha_strategy_id: '',
+        auth_check_url: '',
+        auth_success_selector: '',
+        auth_failure_selector: '',
         username: '',
         password: '',
         actions: '[]',
@@ -256,6 +288,14 @@ export function SiteFormDialog({ open, site, onOpenChange, onSubmit }: SiteFormD
         schedule_date: data.schedule_type === 'once' ? data.schedule_date : null,
         enabled: data.enabled,
         keep_logged_in: data.keep_logged_in,
+        preferred_captcha_strategy_id: data.preferred_captcha_strategy_id || null,
+        auth_check_url: data.keep_logged_in ? data.auth_check_url?.trim() || null : null,
+        auth_success_selector: data.keep_logged_in
+          ? data.auth_success_selector?.trim() || null
+          : null,
+        auth_failure_selector: data.keep_logged_in
+          ? data.auth_failure_selector?.trim() || null
+          : null,
         actions: JSON.parse(data.actions),
       };
 
@@ -413,6 +453,25 @@ export function SiteFormDialog({ open, site, onOpenChange, onSubmit }: SiteFormD
             )}
           </div>
 
+          <div className="space-y-2">
+            <Label htmlFor="preferred_captcha_strategy_id">默认验证码识别方案</Label>
+            <select
+              id="preferred_captcha_strategy_id"
+              {...register('preferred_captcha_strategy_id')}
+              className="h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <option value="">不固定，拾取时选择</option>
+              {captchaStrategies.map((strategy) => (
+                <option key={strategy.id} value={strategy.id}>
+                  {strategy.name}
+                </option>
+              ))}
+            </select>
+            <p className="text-xs text-muted-foreground">
+              拾取验证码动作时会默认带入该方案，也可在动作编辑器中单独切换。
+            </p>
+          </div>
+
           {/* 站点开关 */}
           <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
             <div className="flex items-center space-x-2">
@@ -438,6 +497,53 @@ export function SiteFormDialog({ open, site, onOpenChange, onSubmit }: SiteFormD
               </Label>
             </div>
           </div>
+
+          {watchedKeepLoggedIn && (
+            <div className="space-y-3 rounded-md border border-border bg-muted/20 p-3">
+              <div className="space-y-1">
+                <Label htmlFor="auth_check_url">登录态复验 URL</Label>
+                <Input
+                  id="auth_check_url"
+                  {...register('auth_check_url')}
+                  placeholder={watchedUrl || 'https://example.com/dashboard'}
+                />
+                {errors.auth_check_url && (
+                  <p className="text-sm text-destructive">{errors.auth_check_url.message}</p>
+                )}
+              </div>
+              <div className="grid gap-3 md:grid-cols-2">
+                <div className="space-y-1">
+                  <Label htmlFor="auth_success_selector">成功断言 selector</Label>
+                  <Input
+                    id="auth_success_selector"
+                    {...register('auth_success_selector')}
+                    placeholder="text=收件箱"
+                  />
+                  {errors.auth_success_selector && (
+                    <p className="text-sm text-destructive">
+                      {errors.auth_success_selector.message}
+                    </p>
+                  )}
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="auth_failure_selector">失败断言 selector</Label>
+                  <Input
+                    id="auth_failure_selector"
+                    {...register('auth_failure_selector')}
+                    placeholder='input[type="password"]'
+                  />
+                  {errors.auth_failure_selector && (
+                    <p className="text-sm text-destructive">
+                      {errors.auth_failure_selector.message}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                成功断言填写后必须命中才算通过；失败断言命中会立即判定登录态失效。
+              </p>
+            </div>
+          )}
 
           {/* 凭证变量 */}
           <div className="space-y-2">

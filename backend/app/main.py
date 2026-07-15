@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from app.core.config import settings
 from app.core.database import engine, Base, ensure_sqlite_schema
-from app.api import sites, templates, captcha
+from app.api import sites, templates, captcha, settings as settings_api
 from app.tasks.scheduler import scheduler
 import os
 from fastapi import Depends
@@ -82,6 +82,11 @@ app.include_router(
     captcha.router,
     prefix=f"{settings.API_PREFIX}/captcha",
     tags=["captcha"],
+)
+app.include_router(
+    settings_api.router,
+    prefix=f"{settings.API_PREFIX}/settings",
+    tags=["settings"],
 )
 
 @app.get("/")
