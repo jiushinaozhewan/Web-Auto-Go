@@ -82,6 +82,7 @@ docs/superpowers/
 # Temporary analysis/output
 temp/
 tmp/
+xfgl-app.*.js
 
 # IDE
 .idea/

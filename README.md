@@ -1,19 +1,24 @@
 # Web Auto Go
 
-> 本机优先的网页自动化工作台。把重复网页操作沉淀为可维护、可验证、可复用的自动化流程。
+> 本机优先的网页自动化工作台。把重复网页操作沉淀为可维护、可验证、可复用的自动化流程，并逐步演进为可诊断、可修复、可沉淀经验的自愈动作引擎。
 
 [![Frontend](https://img.shields.io/badge/Frontend-React%20%2B%20Vite-2f6f9f)](#技术栈)
 [![Backend](https://img.shields.io/badge/Backend-FastAPI%20%2B%20Playwright-2f855a)](#技术栈)
 [![Desktop](https://img.shields.io/badge/Desktop-Tauri%202-805ad5)](#桌面端)
+[![Action Engine](https://img.shields.io/badge/Action%20Engine-Custom%20Actions%20%2B%20Picker-6b46c1)](#动作管理与自愈动作引擎)
 [![Security](https://img.shields.io/badge/Security-Local%20First-c05621)](#安全边界)
 [![License](https://img.shields.io/badge/License-MIT-4a5568)](#license)
 
-Web Auto Go 面向本机办公自动化场景：站点管理、元素拾取、动作编排、定时执行、下载/打印、验证码处理、登录态复用验证，都在一个桌面化工作台中完成。
+Web Auto Go 面向本机办公自动化场景：站点管理、元素拾取、动作编排、动作库复用、定时执行、下载/打印、验证码处理、AI 交互、登录态复用验证，都在一个桌面化工作台中完成。
 
 重要边界：本仓库只保存源码、通用配置和文档。账号、密码、Cookie、Token、数据库、浏览器登录态、trace、截图、下载文件等本机数据不应提交到 GitHub。
 
 ## 近期更新
 
+- 新增“动作管理”能力，可将常用动作流程保存为自定义动作类型，在站点流程中复用，减少重复配置。
+- 执行器支持优先尝试本机 Chrome / Edge，再回退到 Playwright bundled Chromium，提升视频、登录态和复杂站点的兼容性。
+- 拾取器增强 iframe、frame、视频控件和开放 Shadow DOM 场景处理，复杂页面的可操作元素更容易沉淀为动作。
+- 新增 `docs/action-engine-implementation-plan.md`，明确自愈动作引擎路线：风险分档、受控 eval、结构化诊断报告、AI 建议和配方库。
 - 新增“设置”页 AI 配置，可分别维护本地模型、联网轻量模型、联网多模态模型的模型名、API 地址、API Key 和 Token 预算。
 - 动作编排新增 `AI 交互`，支持变量化提示词、系统提示词、超时、Token 上限、温度、返回值保存和日志观察。
 - 验证码动作支持站点默认识别方案、动作级主识别方案、备用方案、人工兜底和自定义等待时间。
@@ -34,6 +39,7 @@ Web Auto Go 面向本机办公自动化场景：站点管理、元素拾取、�
 - [登录态与凭证](#登录态与凭证)
 - [验证码识别](#验证码识别)
 - [AI 交互](#ai-交互)
+- [动作管理与自愈动作引擎](#动作管理与自愈动作引擎)
 - [安全边界](#安全边界)
 - [发布前检查](#发布前检查)
 - [项目结构](#项目结构)
@@ -57,6 +63,7 @@ Web Auto Go 适合这些重复、规则明确、需要本机登录环境的网�
 | 站点管理 | 维护站点 URL、启用状态、执行计划、动作脚本、登录方式和运行参数。 |
 | 元素拾取 | 后端启动本机浏览器，通过页面点击生成可编辑动作和选择器。 |
 | 动作编排 | 支持导航、点击、输入、等待、提取、接口请求、验证码识别、下载、打印等动作。 |
+| 动作管理 | 支持把一组动作保存为自定义动作类型，在多个站点中复用。 |
 | AI 交互 | 支持调用本地/联网模型，把变量组合成提示词并把 AI 返回保存为后续动作变量。 |
 | 流程控制 | 支持分组、条件判断、列表循环和 `${__loop_item__}` 等运行时变量。 |
 | 保持登录 | 支持 Playwright Storage State、Session Storage 快照、iframe 检测和站点级复验断言。 |
@@ -64,6 +71,7 @@ Web Auto Go 适合这些重复、规则明确、需要本机登录环境的网�
 | 执行日志 | 保存执行结果、运行日志、失败截图、trace 和下载文件入口。 |
 | 脚本导入导出 | 导出站点动作配置，默认不携带账号、密码、Cookie、Token 或登录态文件。 |
 | 验证码策略 | 支持 Manual Review、DddOCR、PaddleOCR、站点默认方案、动作级主方案和人工兜底。 |
+| 浏览器通道 | 支持优先使用本机 Chrome / Edge，失败时回退到 bundled Chromium。 |
 | 本机安全 | 默认监听 `127.0.0.1`，可选 API Key 保护接口。 |
 
 ## 技术栈
@@ -194,6 +202,7 @@ npm run tauri:build
 | `VITE_API_KEY` | 空 | 前端自动携带的 API Key，应与后端 `API_KEY` 一致。 |
 | `SECRET_KEY` | 空 | 预留给 JWT/历史兼容场景；建议长期使用时设置强随机值。 |
 | `CREDENTIALS_ENCRYPTION_KEY` | 空 | 凭证加密密钥；未设置时使用本机随机密钥文件。 |
+| `BROWSER_CHANNEL` | `auto` | 浏览器通道，支持 `auto`、`chrome`、`msedge`、`chromium`。 |
 | `MAX_CONCURRENT_EXECUTIONS` | `10` | 后台执行最大并发数。 |
 | `MAX_CONCURRENT_TEST_EXECUTIONS` | `2` | 测试/可视化执行最大并发数。 |
 | `MAX_CONCURRENT_AUTH_VERIFICATIONS` | `2` | 登录态真实复验最大并发数，避免同时启动过多 headless 浏览器。 |
@@ -330,6 +339,25 @@ Web Auto Go 支持“保存登录态”，但它不是对所有网站都长期�
 
 提示词支持与其他动作一致的变量语法，例如 `${username}`、`${captcha_text}`、`${ai_response}`。执行日志会打印提交提示词和返回结果，方便调试，但不要把真实密码、Cookie、Token 或私密 API Key 拼进提示词。
 
+## 动作管理与自愈动作引擎
+
+动作管理用于把“已经验证过的一组动作”保存成可复用动作类型。适合这些场景：
+
+- 多个站点共享同一段登录、查询、下载或打印流程。
+- 一个复杂页面需要反复执行同一组 iframe / video / 验证码动作。
+- 调整动作后，希望用统一入口维护，而不是在每个站点里复制粘贴。
+
+当前路线不是让 AI 直接接管浏览器，而是按安全边界逐步建设“自愈动作引擎”：
+
+| 阶段 | 目标 | 人话效果 |
+| --- | --- | --- |
+| Phase 0 | 风险分档、受控脚本动作、Chrome 通道、拾取器穿透、动作库 | 先把复杂页面能稳定操作起来，并把解决办法保存成可复用动作。 |
+| Phase 1 | 结构化诊断报告 | 动作失败时自动整理现场证据，用户不用从日志和截图里盲猜。 |
+| Phase 2 | AI 建议修复 | AI 根据诊断报告生成候选选择器、脚本或动作定义，但必须经过试跑和用户确认。 |
+| Phase 3 | 配方库 | 解决过的问题沉淀为配方，下次相似页面先复验再复用。 |
+
+更完整的实施计划见 [docs/action-engine-implementation-plan.md](docs/action-engine-implementation-plan.md)。
+
 ## 动作变量
 
 动作脚本可以通过变量占位符引用运行时数据：
@@ -367,6 +395,7 @@ Web Auto Go 的设计边界是“源码可公开，本机数据不公开”。
 - `.env`、`.env.*`
 - `credentials.key`
 - Cookie、Token、真实账号、真实密码、密钥文件
+- 外部站点打包脚本或抓取到的前端 bundle，例如 `xfgl-app.*.js`
 - 浏览器 trace、截图、下载文件和执行日志
 - `node_modules/`、虚拟环境、构建产物和临时目录
 
@@ -395,7 +424,7 @@ git status --short
 git diff --check
 git diff --cached --name-only
 git diff --cached
-git diff --cached --name-only | rg -n "(^|/)(\.env|.*\.db|.*\.sqlite|.*\.sqlite3|credentials\.key|.*storage-state\.json|.*session-storage\.json|.*auth-meta\.json|artifacts/|backend/artifacts/|node_modules/|frontend/dist/|backend/venv/|temp/)"
+git diff --cached --name-only | rg -n "(^|/)(\.env|.*\.db|.*\.sqlite|.*\.sqlite3|credentials\.key|.*storage-state\.json|.*session-storage\.json|.*auth-meta\.json|artifacts/|backend/artifacts/|node_modules/|frontend/dist/|backend/venv/|temp/|xfgl-app\..*\.js)"
 git diff --cached | rg -n "password|passwd|pwd|token|secret|cookie|authorization|credential|storage-state|session-storage|auth-meta|BEGIN [A-Z ]*PRIVATE KEY"
 npm run lint
 npm run test
@@ -427,6 +456,7 @@ web-auto-go/
 │  └─ package.json
 ├─ src-tauri/            # Tauri 2 桌面端配置
 ├─ config/               # 通用配置示例，不包含个人凭证
+├─ docs/                 # 实施计划、架构说明和长期路线
 ├─ scripts/              # 项目检查脚本
 ├─ QUICKSTART.md         # 快速启动补充说明
 ├─ package.json          # 根命令入口

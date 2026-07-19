@@ -1099,6 +1099,57 @@ class ActionExecutor:
 
         return self._merge_selector_candidates(original, candidates)
 
+    def _normalize_click_position(self, action: Dict[str, Any]) -> dict[str, float] | None:
+        raw = action.get("click_position")
+        if not isinstance(raw, dict):
+            return None
+
+        position: dict[str, float] = {}
+        for source_key, target_key in (
+            ("ratioX", "ratio_x"),
+            ("ratio_x", "ratio_x"),
+            ("ratioY", "ratio_y"),
+            ("ratio_y", "ratio_y"),
+            ("x", "x"),
+            ("y", "y"),
+        ):
+            if source_key not in raw:
+                continue
+            try:
+                value = float(raw[source_key])
+            except (TypeError, ValueError):
+                continue
+            if target_key.startswith("ratio_"):
+                value = min(1.0, max(0.0, value))
+            elif value < 0:
+                value = 0.0
+            position[target_key] = value
+
+        if {"ratio_x", "ratio_y"}.issubset(position) or {"x", "y"}.issubset(position):
+            return position
+        return None
+
+    async def _resolve_click_position(self, target: Any, selector: str, action: Dict[str, Any]) -> dict[str, float] | None:
+        position = self._normalize_click_position(action)
+        if not position:
+            return None
+
+        if {"ratio_x", "ratio_y"}.issubset(position):
+            try:
+                locator = target.locator(selector).first
+                box = await locator.bounding_box(timeout=int(action.get("timeout", 5000)))
+                if box and box.get("width") and box.get("height"):
+                    return {
+                        "x": max(0.0, min(float(box["width"]), float(box["width"]) * position["ratio_x"])),
+                        "y": max(0.0, min(float(box["height"]), float(box["height"]) * position["ratio_y"])),
+                    }
+            except Exception:
+                pass
+
+        if {"x", "y"}.issubset(position):
+            return {"x": position["x"], "y": position["y"]}
+        return None
+
     def _resolve_action_target(self, page: Page, action: Dict[str, Any], credentials: Dict[str, Any]):
         frame_data = action.get("frame") if isinstance(action.get("frame"), dict) else {}
         frame_url = self._resolve_template(
@@ -1281,18 +1332,58 @@ class ActionExecutor:
                     else:
                         log(f"🚀 启动浏览器 (headless={headless})")
                         log("🖨️ 启用静默打印参数 --kiosk-printing")
-                        browser = await asyncio.wait_for(
-                            p.chromium.launch(
-                                headless=headless,
-                                slow_mo=500 if not headless else 0,  # 测试模式下放慢速度
-                                args=[
-                                    "--disable-blink-features=AutomationControlled",  # 隐藏自动化标记
-                                    "--kiosk-printing",
-                                ],
-                            ),
-                            timeout=60,
-                        )
+                        launch_args = [
+                            "--disable-blink-features=AutomationControlled",  # 隐藏自动化标记
+                            "--kiosk-printing",
+                        ]
+                        if not headless:
+                            launch_args.append("--start-maximized")
+                        preferred_channel = str(
+                            site_config.get("browser_channel")
+                            or getattr(settings, "BROWSER_CHANNEL", "auto")
+                            or "auto"
+                        ).strip().lower()
+                        if preferred_channel in ("", "auto"):
+                            browser_channels: list[str | None] = ["chrome", "msedge", None]
+                        elif preferred_channel in ("bundled", "chromium", "playwright"):
+                            browser_channels = [None]
+                        else:
+                            browser_channels = [preferred_channel, None]
+
+                        last_launch_error: Exception | None = None
+                        for browser_channel in browser_channels:
+                            launch_options: Dict[str, Any] = {
+                                "headless": headless,
+                                "slow_mo": 500 if not headless else 0,  # 测试模式下放慢速度
+                                "args": launch_args,
+                            }
+                            if browser_channel:
+                                launch_options["channel"] = browser_channel
+
+                            try:
+                                channel_label = browser_channel or "bundled chromium"
+                                log(f"🌐 尝试启动浏览器通道: {channel_label}")
+                                browser = await asyncio.wait_for(
+                                    p.chromium.launch(**launch_options),
+                                    timeout=60,
+                                )
+                                if browser_channel:
+                                    log(f"✅ 已使用本机浏览器通道: {browser_channel}")
+                                else:
+                                    log("✅ 已使用 Playwright bundled Chromium")
+                                break
+                            except Exception as launch_error:
+                                last_launch_error = launch_error
+                                if browser_channel:
+                                    log(f"⚠️ 浏览器通道 {browser_channel} 启动失败，尝试下一个可用通道")
+
+                        if browser is None:
+                            if last_launch_error is not None:
+                                raise last_launch_error
+                            raise RuntimeError("无法启动浏览器")
                         context_options: Dict[str, Any] = {"accept_downloads": True}
+                        if not headless:
+                            context_options["viewport"] = None
                         if self._storage_state_exists(storage_state_path):
                             context_options["storage_state"] = storage_state_path
                             log("🔐 已加载本站点保持登录状态")
@@ -3450,6 +3541,14 @@ class ActionExecutor:
 
             async def perform_click() -> Page:
                 target = self._resolve_action_target(page, action, credentials)
+
+                async def click_target(candidate: str) -> None:
+                    position = await self._resolve_click_position(target, candidate, action)
+                    if position:
+                        await target.click(candidate, timeout=click_timeout, position=position)
+                        return
+                    await target.click(candidate, timeout=click_timeout)
+
                 if switch_to_popup:
                     popup_timeout = int(action.get("popup_timeout", 15000))
                     popup_wait_until = action.get("popup_wait_until", "domcontentloaded")
@@ -3457,7 +3556,7 @@ class ActionExecutor:
 
                     try:
                         async with page.expect_popup(timeout=popup_timeout) as popup_info:
-                            await target.click(selector, timeout=click_timeout)
+                            await click_target(selector)
                         new_page = await popup_info.value
 
                         try:
@@ -3485,7 +3584,7 @@ class ActionExecutor:
                         # 如果用户标记为 optional，则不强制要求一定出现新窗口
                         if optional:
                             try:
-                                await target.click(selector, timeout=click_timeout)
+                                await click_target(selector)
                             except Exception:
                                 pass
                             return page
@@ -3494,7 +3593,7 @@ class ActionExecutor:
                 last_error = None
                 for candidate in self._click_selector_candidates(selector, action):
                     try:
-                        await target.click(candidate, timeout=click_timeout)
+                        await click_target(candidate)
                         if candidate != selector:
                             try:
                                 getattr(self, "_log")(f"🧩 点击选择器回退成功: {candidate}")
@@ -3776,6 +3875,9 @@ class ActionExecutor:
                     or any(marker in payload_text for marker in ("打印", "点击打印"))
                 )
                 is_print = bool(payload.get("isPrint", False) or print_like_text)
+                is_video_control = bool(payload.get("isVideoControl", False))
+                raw_click_position = payload.get("click_position")
+                click_position = raw_click_position if isinstance(raw_click_position, dict) else None
                 download_like_text = any(
                     marker in payload_text_lower
                     for marker in ("download", "export", "pdf", "excel", "xlsx", "print")
@@ -3867,6 +3969,9 @@ class ActionExecutor:
                     click_action = {"type": "click", "selector": selector, "timeout": 20000}
                     if payload_text:
                         click_action["text"] = payload_text
+                    if click_position:
+                        click_action["click_position"] = click_position
+                        click_action["action_name"] = "点击视频控件位置" if is_video_control else "点击指定位置"
                     if len(selector_candidates) > 1:
                         click_action["selector_candidates"] = selector_candidates
                     hint_actions.append(self._apply_frame_context(click_action, frame_context))
@@ -3893,29 +3998,33 @@ class ActionExecutor:
                             frame_context,
                         ))
 
-                    # 常用需求：把元素文本作为"执行结果"保存并带时间戳
-                    extract_action = {
-                        "type": "extract",
-                        "selector": selector,
-                        "extract": "innerText",
-                        "trim": True,
-                        "as_result": True,
-                        "result_label": "执行结果",
-                        "wait_state": "visible",
-                        "wait_non_empty": True,
-                        "timeout": 20000,
-                    }
-                    if len(selector_candidates) > 1:
-                        extract_action["selector_candidates"] = selector_candidates
-                    hint_actions.append(self._apply_frame_context(extract_action, frame_context))
+                    if not is_video_control:
+                        # 常用需求：把元素文本作为"执行结果"保存并带时间戳
+                        extract_action = {
+                            "type": "extract",
+                            "selector": selector,
+                            "extract": "innerText",
+                            "trim": True,
+                            "as_result": True,
+                            "result_label": "执行结果",
+                            "wait_state": "visible",
+                            "wait_non_empty": True,
+                            "timeout": 20000,
+                        }
+                        if len(selector_candidates) > 1:
+                            extract_action["selector_candidates"] = selector_candidates
+                        hint_actions.append(self._apply_frame_context(extract_action, frame_context))
 
                 # 给一些通用建议
                 print_payload = {
                     "selector": selector,
-                        "tag": payload_tag,
-                        "text": payload_text,
-                        "selector_candidates": selector_candidates,
-                    }
+                    "tag": payload_tag,
+                    "text": payload_text,
+                    "selector_candidates": selector_candidates,
+                }
+                if click_position:
+                    print_payload["click_position"] = click_position
+                    print_payload["is_video_control"] = is_video_control
                 print_payload.update(self._apply_frame_context({}, frame_context))
 
                 # 实时输出提示到日志（会通过 SSE 推到前端）
@@ -3924,6 +4033,11 @@ class ActionExecutor:
                         getattr(self, "_log")(f"🎯 已录制拖动：{selector} → 偏移 ({offset_x}, {offset_y})")
                     elif is_print:
                         getattr(self, "_log")("🖨️ 已拦截打印对话框，并生成打印动作")
+                    elif is_video_control and click_position:
+                        getattr(self, "_log")(
+                            f"🎬 已选择视频控件位置：{selector} "
+                            f"({click_position.get('x')}, {click_position.get('y')})"
+                        )
                     else:
                         getattr(self, "_log")(f"🎯 已选择元素：{selector}")
                         if payload_text:
@@ -3944,6 +4058,8 @@ class ActionExecutor:
                         "suggested_actions": hint_actions,
                         "is_drag": is_drag,
                         "is_print": is_print,
+                        "is_video_control": is_video_control,
+                        "click_position": click_position,
                         "offset_x": offset_x if is_drag else None,
                         "offset_y": offset_y if is_drag else None,
                         "window": {
@@ -4359,7 +4475,7 @@ class ActionExecutor:
                 return String(s).replace(/[^a-zA-Z0-9_-]/g, (c) => '\\\\' + c);
               };
 
-              const isSafeClass = (c) => /^[a-zA-Z0-9_-]+$/.test(c);
+              const isSafeClass = (c) => /^-?[_a-zA-Z][_a-zA-Z0-9-]*$/.test(c);
               const isStableId = (id) => {
                 if (!id) return false;
                 if (/^auto-id-\d{6,}$/i.test(id)) return false;
@@ -4399,7 +4515,7 @@ class ActionExecutor:
                   const classList = Array.from(el.classList || []).filter(isSafeClass);
                   if (['button', 'a', 'li'].includes(tag)) push(`${tag}:has-text(${shortText})`);
                   if (role) push(`[role="${role.replace(/"/g, '\\"')}"]:has-text(${shortText})`);
-                  if (classList.length) push(`.${classList.slice(0, 2).join('.')}:has-text(${shortText})`);
+                  if (classList.length) push(`.${classList.slice(0, 2).map(cssEscape).join('.')}:has-text(${shortText})`);
                 }
 
                 const parts = [];
@@ -4409,7 +4525,7 @@ class ActionExecutor:
                   let part = tag;
 
                   const classList = Array.from(cur.classList || []).filter(isSafeClass).slice(0, 2);
-                  if (classList.length) part += '.' + classList.join('.');
+                  if (classList.length) part += '.' + classList.map(cssEscape).join('.');
 
                   const parent = cur.parentElement;
                   if (parent) {
@@ -4477,19 +4593,179 @@ class ActionExecutor:
                 }
               };
 
+              const closestVideoElement = (el) => {
+                const target = el && el.nodeType === 1 ? el : null;
+                if (!target) return null;
+                const tag = (target.tagName || '').toLowerCase();
+                if (tag === 'video') return target;
+                try {
+                  return target.closest ? target.closest('video') : null;
+                } catch (e) {
+                  return null;
+                }
+              };
+
+              const elementClickPosition = (el, e) => {
+                if (!el || !e) return null;
+                try {
+                  const rect = el.getBoundingClientRect();
+                  const width = Math.max(0, rect.width || 0);
+                  const height = Math.max(0, rect.height || 0);
+                  if (!width || !height) return null;
+                  const x = Math.max(0, Math.min(width, e.clientX - rect.left));
+                  const y = Math.max(0, Math.min(height, e.clientY - rect.top));
+                  return {
+                    x: Math.round(x),
+                    y: Math.round(y),
+                    width: Math.round(width),
+                    height: Math.round(height),
+                    ratio_x: Number((x / width).toFixed(6)),
+                    ratio_y: Number((y / height).toFixed(6))
+                  };
+                } catch (err) {
+                  return null;
+                }
+              };
+
+              const videoSummaryText = (video) => {
+                if (!video) return '视频控件位置';
+                const parts = ['视频控件位置'];
+                try {
+                  if (Number.isFinite(video.currentTime)) parts.push(`当前 ${Math.round(video.currentTime)}s`);
+                  if (Number.isFinite(video.duration)) parts.push(`总长 ${Math.round(video.duration)}s`);
+                  parts.push(video.paused ? '暂停' : '播放中');
+                  if (video.muted) parts.push('静音');
+                } catch (e) {}
+                return parts.join(' / ');
+              };
+
+              const pickEventElement = (e) => {
+                try {
+                  const path = e && typeof e.composedPath === 'function' ? e.composedPath() : [];
+                  for (const item of path || []) {
+                    if (!item || item.nodeType !== 1) continue;
+                    if (item === document.documentElement || item === document.body) continue;
+                    return item;
+                  }
+                } catch (err) {}
+                try {
+                  return document.elementFromPoint(e.clientX, e.clientY);
+                } catch (err) {
+                  return null;
+                }
+              };
+
+              const closestInteractiveElement = (el) => {
+                const target = el && el.nodeType === 1 ? el : null;
+                if (!target) return null;
+                try {
+                  const interactive = target.closest(
+                    'button, a, input, textarea, select, summary, [role="button"], [role="link"], [onclick], [tabindex]:not([tabindex="-1"])'
+                  );
+                  if (!interactive || interactive === document.body || interactive === document.documentElement) return null;
+                  return interactive;
+                } catch (err) {
+                  return null;
+                }
+              };
+
+              const isVideoPlayerControl = (el) => {
+                const target = el && el.nodeType === 1 ? el : null;
+                if (!target) return false;
+                try {
+                  return !!target.closest('.video-js, .fish-video, .course-video, [class*="video"], [class*="Video"]');
+                } catch (err) {
+                  return false;
+                }
+              };
+
+              let lastVideoPickAt = 0;
+              let lastVideoPickPoint = null;
+
+              const emitPickedElement = (e, videoOnly) => {
+                if (!e || !e.altKey) return false;
+                const el = pickEventElement(e);
+                if (!el) return false;
+                const videoEl = closestVideoElement(el);
+                if (videoOnly && !videoEl) return false;
+
+                const interactiveEl = videoEl ? null : closestInteractiveElement(el);
+                const pickedEl = videoEl || interactiveEl || el;
+                const isVideoControlPick = !!videoEl || isVideoPlayerControl(pickedEl);
+                const clickPosition = videoEl ? elementClickPosition(videoEl, e) : null;
+                const candidates = selectorCandidates(pickedEl);
+                const selector = candidates[0] || bestSelector(pickedEl);
+                if (!selector) return false;
+
+                if (videoEl) {
+                  const now = Date.now();
+                  const pointKey = `${Math.round(e.clientX)}:${Math.round(e.clientY)}`;
+                  if (lastVideoPickPoint === pointKey && now - lastVideoPickAt < 350) {
+                    stopPickedEvent(e);
+                    return true;
+                  }
+                  lastVideoPickAt = now;
+                  lastVideoPickPoint = pointKey;
+                }
+
+                stopPickedEvent(e);
+                const text = videoEl
+                  ? videoSummaryText(videoEl)
+                  : (pickedEl.innerText || pickedEl.textContent || '').trim().slice(0, 500);
+                const tag = (pickedEl.tagName || '').toLowerCase();
+                const editable = !videoEl && !!(pickedEl.matches && pickedEl.matches('input, textarea, [contenteditable="true"]'));
+                const imageSrc = captureImage(pickedEl);
+                const fieldMeta = editable ? {
+                  input_type: (pickedEl.getAttribute('type') || '').toLowerCase(),
+                  name: pickedEl.getAttribute('name') || '',
+                  id: pickedEl.getAttribute('id') || '',
+                  placeholder: pickedEl.getAttribute('placeholder') || '',
+                  autocomplete: pickedEl.getAttribute('autocomplete') || '',
+                  aria_label: pickedEl.getAttribute('aria-label') || ''
+                } : {};
+
+                // 更新面板显示（用户不需要看日志也能知道能做什么）
+                const panel = document.getElementById('__al_picker_panel__');
+                if (panel) {
+                  const last = panel.querySelector('[data-role="last"]');
+                  if (last) last.textContent = selector || '（未知）';
+                  const ops = panel.querySelector('[data-role="ops"]');
+                  if (ops) ops.textContent = isVideoControlPick ? 'video click / wait' : (editable ? 'wait / click / fill' : 'wait / click');
+                }
+
+                window.__al_pick && window.__al_pick({
+                  selector,
+                  selector_candidates: candidates,
+                  text,
+                  tag,
+                  editable,
+                  imageSrc,
+                  isVideoControl: isVideoControlPick,
+                  click_position: clickPosition,
+                  ...fieldMeta
+                });
+                return true;
+              };
+
               let lastEl = null;
               let isDragging = false;
               let dragStartInfo = null;  // 记录拖动起始信息
+
+              document.addEventListener('pointerdown', (e) => {
+                if (!window[STATE.enabled]) return;
+                emitPickedElement(e, true);
+              }, true);
 
               // 拖动开始时暂停高亮更新（兼容滑块验证码等拖拽交互）
               document.addEventListener('mousedown', (e) => {
                 if (!window[STATE.enabled]) return;
                 if (handlePrintTriggerEvent(e)) return;
+                if (emitPickedElement(e, true)) return;
                 isDragging = true;
                 
                 // Alt+mousedown 开始录制拖动
                 if (e.altKey) {
-                  const el = document.elementFromPoint(e.clientX, e.clientY);
+                  const el = pickEventElement(e);
                   if (el) {
                     const candidates = selectorCandidates(el);
                     dragStartInfo = {
@@ -4565,35 +4841,7 @@ class ActionExecutor:
                 if (!window[STATE.enabled]) return;
                 if (handlePrintTriggerEvent(e)) return;
                 if (!e.altKey) return;
-                const el = document.elementFromPoint(e.clientX, e.clientY);
-                if (!el) return;
-                e.preventDefault();
-                e.stopPropagation();
-                const candidates = selectorCandidates(el);
-                const selector = candidates[0] || bestSelector(el);
-                const text = (el.innerText || el.textContent || '').trim().slice(0, 500);
-                const tag = (el.tagName || '').toLowerCase();
-                const editable = !!(el.matches && el.matches('input, textarea, [contenteditable="true"]'));
-                const imageSrc = captureImage(el);
-                const fieldMeta = editable ? {
-                  input_type: (el.getAttribute('type') || '').toLowerCase(),
-                  name: el.getAttribute('name') || '',
-                  id: el.getAttribute('id') || '',
-                  placeholder: el.getAttribute('placeholder') || '',
-                  autocomplete: el.getAttribute('autocomplete') || '',
-                  aria_label: el.getAttribute('aria-label') || ''
-                } : {};
-
-                // 更新面板显示（用户不需要看日志也能知道能做什么）
-                const panel = document.getElementById('__al_picker_panel__');
-                if (panel) {
-                  const last = panel.querySelector('[data-role="last"]');
-                  if (last) last.textContent = selector || '（未知）';
-                  const ops = panel.querySelector('[data-role="ops"]');
-                  if (ops) ops.textContent = editable ? 'wait / click / fill' : 'wait / click';
-                }
-
-                window.__al_pick && window.__al_pick({ selector, selector_candidates: candidates, text, tag, editable, imageSrc, ...fieldMeta });
+                emitPickedElement(e, false);
               }, true);
             })();
             """

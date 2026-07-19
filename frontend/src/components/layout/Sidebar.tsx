@@ -4,7 +4,7 @@
  * 显示导航菜单、Logo、主题切换等。
  */
 import { Link, useLocation } from 'react-router-dom';
-import { Home, Database, FileText, Moon, Sun, Settings } from 'lucide-react';
+import { Bot, Home, Database, FileText, Moon, Sun, Workflow } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useTheme } from '@/components/theme-provider';
 import { cn } from '@/lib/utils';
@@ -13,7 +13,8 @@ const navigation = [
   { name: '首页', href: '/', icon: Home },
   { name: '站点管理', href: '/sites', icon: Database },
   { name: '执行日志', href: '/logs', icon: FileText },
-  { name: '设置', href: '/settings', icon: Settings },
+  { name: 'Ai配置', href: '/settings', icon: Bot },
+  { name: '动作管理', href: '/actions', icon: Workflow },
 ];
 
 export function Sidebar() {

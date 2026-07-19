@@ -11,6 +11,7 @@ import { HomePage } from '@/pages/HomePage';
 import { SitesPageNew } from '@/pages/SitesPageNew';
 import { LogsPageNew } from '@/pages/LogsPageNew';
 import { SettingsPage } from '@/pages/SettingsPage';
+import { ActionManagementPage } from '@/pages/ActionManagementPage';
 import { Toaster } from '@/components/ui/sonner';
 
 function App() {
@@ -25,6 +26,7 @@ function App() {
                 <Route path="/sites" element={<SitesPageNew />} />
                 <Route path="/logs" element={<LogsPageNew />} />
                 <Route path="/settings" element={<SettingsPage />} />
+                <Route path="/actions" element={<ActionManagementPage />} />
               </Routes>
             </AppLayout>
           </BrowserRouter>

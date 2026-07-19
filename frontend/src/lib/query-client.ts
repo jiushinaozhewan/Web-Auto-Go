@@ -63,4 +63,9 @@ export const queryKeys = {
   settings: {
     ai: ['settings', 'ai'] as const,
   },
+
+  customActions: {
+    all: ['custom-actions'] as const,
+    detail: (id: number) => ['custom-actions', id] as const,
+  },
 } as const;

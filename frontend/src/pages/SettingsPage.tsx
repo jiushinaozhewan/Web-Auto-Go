@@ -61,7 +61,7 @@ export function SettingsPage() {
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 p-4 md:p-6">
       <div className="flex flex-col gap-2 md:flex-row md:items-end md:justify-between">
         <div>
-          <h1 className="text-2xl font-semibold tracking-normal">设置</h1>
+          <h1 className="text-2xl font-semibold tracking-normal">Ai配置</h1>
           <p className="text-sm text-muted-foreground">
             AI 模型档案会被“AI 交互”动作调用，API Key 仅加密保存在本机后端。
           </p>

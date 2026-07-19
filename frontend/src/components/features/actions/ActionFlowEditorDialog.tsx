@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Dialog,
   DialogContent,
@@ -17,6 +17,8 @@ import {
   ChevronUp,
   Bot,
   Clock,
+  ClipboardPaste,
+  Copy,
   Database,
   GitBranch,
   Globe,
@@ -39,7 +41,18 @@ import type { LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Action } from '@/types';
 import { CAPTCHA_ACTION_TIMEOUT_MS } from '@/lib/action-defaults';
+import {
+  readLegacyCustomActionDefinitions,
+  removeLegacyCustomActionDefinition,
+  saveLegacyCustomActionDefinition,
+} from '@/lib/custom-action-legacy';
 import { useCaptchaStrategies } from '@/hooks/use-captcha';
+import {
+  useCreateCustomAction,
+  useCustomActions,
+  useDeleteCustomAction,
+  useMigrateLegacyCustomActions,
+} from '@/hooks/use-custom-actions';
 
 interface ActionFlowEditorDialogProps {
   open: boolean;
@@ -68,6 +81,7 @@ interface ActionTypeDefinition {
 
 interface CustomActionDefinition {
   id: string;
+  backendId?: number;
   label: string;
   actions: Action[];
 }
@@ -79,8 +93,6 @@ interface ColorPoint {
   tolerance?: number;
   label?: string;
 }
-
-const CUSTOM_ACTION_STORAGE_KEY = 'auto-login-v2.custom-action-types';
 
 const BUILTIN_ACTION_TYPES: ActionTypeDefinition[] = [
   { value: 'navigate', label: '导航到 URL', icon: Navigation },
@@ -125,52 +137,6 @@ function isStructureActionType(type: string) {
 
 function cloneActions(actions: Action[]): Action[] {
   return JSON.parse(JSON.stringify(actions || []));
-}
-
-function sanitizeCustomActionId(label: string, existing: CustomActionDefinition[]) {
-  const ascii = label
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  const base = ascii || 'custom_action';
-  let suffix = 1;
-  let id = `${base}_${suffix}`;
-  const used = new Set(existing.map((item) => item.id));
-  while (used.has(id)) {
-    suffix += 1;
-    id = `${base}_${suffix}`;
-  }
-  return id;
-}
-
-function loadCustomActionDefinitions(): CustomActionDefinition[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const raw = window.localStorage.getItem(CUSTOM_ACTION_STORAGE_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (item): item is CustomActionDefinition =>
-          item &&
-          typeof item.id === 'string' &&
-          typeof item.label === 'string' &&
-          Array.isArray(item.actions),
-      )
-      .map((item) => ({
-        id: item.id,
-        label: item.label,
-        actions: cloneActions(item.actions),
-      }));
-  } catch {
-    return [];
-  }
-}
-
-function saveCustomActionDefinitions(definitions: CustomActionDefinition[]) {
-  if (typeof window === 'undefined') return;
-  window.localStorage.setItem(CUSTOM_ACTION_STORAGE_KEY, JSON.stringify(definitions));
 }
 
 function getActionTypeOptions(customActionTypes: CustomActionDefinition[]): ActionTypeDefinition[] {
@@ -410,6 +376,62 @@ function getListLengthAtPath(current: Action[], path: ActionListPath): number {
   return getListAtPath(current, path).length;
 }
 
+function normalizeMoveTarget(value: number, itemCount: number): number {
+  if (!Number.isFinite(value)) return 1;
+  const intValue = Math.trunc(value);
+  if (intValue < 1) return 1;
+  if (intValue > itemCount) return itemCount;
+  return intValue;
+}
+
+function sortedUniqueIndexes(indexes: number[], itemCount: number): number[] {
+  return Array.from(
+    new Set(indexes.filter((index) => Number.isInteger(index) && index >= 0 && index < itemCount)),
+  ).sort((left, right) => left - right);
+}
+
+function moveActionIndexes(items: Action[], indexes: number[], direction: 'up' | 'down'): Action[] {
+  const selectedIndexes = sortedUniqueIndexes(indexes, items.length);
+  if (selectedIndexes.length === 0) return items;
+  const selected = new Set(selectedIndexes);
+  const next = [...items];
+
+  if (direction === 'up') {
+    for (const index of selectedIndexes) {
+      if (index > 0 && !selected.has(index - 1)) {
+        [next[index - 1], next[index]] = [next[index], next[index - 1]];
+      }
+    }
+    return next;
+  }
+
+  for (const index of [...selectedIndexes].reverse()) {
+    if (index < next.length - 1 && !selected.has(index + 1)) {
+      [next[index], next[index + 1]] = [next[index + 1], next[index]];
+    }
+  }
+  return next;
+}
+
+function moveActionIndexesToPosition(items: Action[], indexes: number[], targetPosition: number): Action[] {
+  const selectedIndexes = sortedUniqueIndexes(indexes, items.length);
+  if (selectedIndexes.length === 0) return items;
+
+  const selected = new Set(selectedIndexes);
+  const selectedActions = selectedIndexes.map((index) => items[index]);
+  const remaining = items.filter((_, index) => !selected.has(index));
+  const insertAt = Math.min(
+    Math.max(normalizeMoveTarget(targetPosition, items.length) - 1, 0),
+    remaining.length,
+  );
+
+  return [
+    ...remaining.slice(0, insertAt),
+    ...selectedActions,
+    ...remaining.slice(insertAt),
+  ];
+}
+
 function defaultCondition(kind: string) {
   if (kind === 'context_equals' || kind === 'context_not_equals') {
     return { kind, name: '', value: '' };
@@ -512,6 +534,27 @@ function childCount(action: Action): number {
   );
 }
 
+function getApiErrorMessage(error: unknown): string | null {
+  if (!error || typeof error !== 'object') return null;
+  const response = (error as { response?: { data?: unknown; status?: number } }).response;
+  const data = response?.data;
+  if (data && typeof data === 'object') {
+    const detail = (data as { detail?: unknown }).detail;
+    if (typeof detail === 'string' && detail.trim()) return detail.trim();
+  }
+  if (typeof data === 'string' && data.trim()) return data.trim();
+  const message = (error as { message?: unknown }).message;
+  return typeof message === 'string' && message.trim() ? message.trim() : null;
+}
+
+function shouldFallbackToLegacyCustomActions(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const response = (error as { response?: { status?: number } }).response;
+  if (!response) return true;
+  const status = response.status;
+  return typeof status === 'number' && (status === 404 || status >= 500);
+}
+
 export function ActionFlowEditorDialog({
   open,
   actions: initialActions,
@@ -524,10 +567,39 @@ export function ActionFlowEditorDialog({
   const [loopCount, setLoopCount] = useState<number>(initialLoopCount || 1);
   const [actionIntervalMs, setActionIntervalMs] = useState<number>(initialActionIntervalMs || 0);
   const [expandedActions, setExpandedActions] = useState<Record<string, boolean>>({});
-  const [customActionTypes, setCustomActionTypes] = useState<CustomActionDefinition[]>([]);
   const [customActionName, setCustomActionName] = useState('');
   const [saving, setSaving] = useState(false);
+  const [selectedActionKeys, setSelectedActionKeys] = useState<Record<string, boolean>>({});
+  const [copiedActions, setCopiedActions] = useState<Action[]>([]);
+  const [moveTargets, setMoveTargets] = useState<Record<string, string>>({});
+  const [legacyActionVersion, setLegacyActionVersion] = useState(0);
   const { data: captchaStrategies = [], isLoading: captchaStrategiesLoading } = useCaptchaStrategies();
+  const { data: customActionsData } = useCustomActions();
+  const createCustomAction = useCreateCustomAction();
+  const deleteCustomAction = useDeleteCustomAction();
+  useMigrateLegacyCustomActions(customActionsData?.data);
+  const customActionTypes = useMemo<CustomActionDefinition[]>(
+    () => {
+      const serverDefinitions = (customActionsData?.data || [])
+        .filter((item) => item.enabled)
+        .map((item) => ({
+          id: item.type_key,
+          backendId: item.id,
+          label: item.name,
+          actions: cloneActions(item.actions),
+        }));
+      const serverIds = new Set(serverDefinitions.map((item) => item.id));
+      const legacyDefinitions = readLegacyCustomActionDefinitions()
+        .filter((item) => item.id && !serverIds.has(item.id))
+        .map((item) => ({
+          id: item.id,
+          label: item.label,
+          actions: cloneActions(item.actions),
+        }));
+      return [...serverDefinitions, ...legacyDefinitions];
+    },
+    [customActionsData, legacyActionVersion],
+  );
 
   useEffect(() => {
     if (open) {
@@ -535,8 +607,10 @@ export function ActionFlowEditorDialog({
       setLoopCount(initialLoopCount || 1);
       setActionIntervalMs(initialActionIntervalMs || 0);
       setExpandedActions({});
-      setCustomActionTypes(loadCustomActionDefinitions());
       setCustomActionName('');
+      setSelectedActionKeys({});
+      setCopiedActions([]);
+      setMoveTargets({});
     }
   }, [open, initialActions, initialLoopCount, initialActionIntervalMs]);
 
@@ -560,6 +634,36 @@ export function ActionFlowEditorDialog({
     setActions((current) => updateListAtPath(current, path, updater));
   };
 
+  const setActionListDirect = (path: ActionListPath, nextItems: Action[]) => {
+    setActions((current) => updateListAtPath(current, path, () => nextItems));
+  };
+
+  const getSelectedIndexesForPath = (path: ActionListPath) => {
+    const items = getListAtPath(actions, path);
+    return items
+      .map((_, index) => index)
+      .filter((index) => selectedActionKeys[actionPathKey(path, index)]);
+  };
+
+  const setSelectedIndexesForPath = (path: ActionListPath, indexes: number[]) => {
+    setSelectedActionKeys(
+      Object.fromEntries(indexes.map((index) => [actionPathKey(path, index), true])),
+    );
+  };
+
+  const toggleActionSelection = (path: ActionListPath, index: number, checked: boolean) => {
+    const key = actionPathKey(path, index);
+    setSelectedActionKeys((current) => {
+      const next = { ...current };
+      if (checked) {
+        next[key] = true;
+      } else {
+        delete next[key];
+      }
+      return next;
+    });
+  };
+
   const addAction = (path: ActionListPath, index?: number, type: string = 'click') => {
     const insertAt = index === undefined ? undefined : index + 1;
     setActionList(path, (items) => {
@@ -574,16 +678,66 @@ export function ActionFlowEditorDialog({
 
   const removeAction = (path: ActionListPath, index: number) => {
     setActionList(path, (items) => items.filter((_, itemIndex) => itemIndex !== index));
+    setSelectedActionKeys({});
   };
 
   const moveAction = (path: ActionListPath, index: number, direction: 'up' | 'down') => {
+    const items = getListAtPath(actions, path);
+    const nextItems = moveActionIndexes(items, [index], direction);
+    if (nextItems === items) return;
+    setActionListDirect(path, nextItems);
+    const nextIndex = direction === 'up' ? Math.max(index - 1, 0) : Math.min(index + 1, items.length - 1);
+    setSelectedIndexesForPath(path, [nextIndex]);
+  };
+
+  const moveSelectedActions = (path: ActionListPath, direction: 'up' | 'down') => {
+    const items = getListAtPath(actions, path);
+    const selectedIndexes = getSelectedIndexesForPath(path);
+    const nextItems = moveActionIndexes(items, selectedIndexes, direction);
+    setActionListDirect(path, nextItems);
+    setSelectedIndexesForPath(
+      path,
+      sortedUniqueIndexes(selectedIndexes, items.length).map((index) =>
+        direction === 'up' ? Math.max(index - 1, 0) : Math.min(index + 1, items.length - 1),
+      ),
+    );
+  };
+
+  const moveActionsToTarget = (path: ActionListPath, indexes: number[], targetValue: string) => {
+    const items = getListAtPath(actions, path);
+    const selectedIndexes = sortedUniqueIndexes(indexes, items.length);
+    if (selectedIndexes.length === 0) return;
+    const target = normalizeMoveTarget(parseInt(targetValue, 10), items.length);
+    const nextItems = moveActionIndexesToPosition(items, selectedIndexes, target);
+    setActionListDirect(path, nextItems);
+    setSelectedIndexesForPath(
+      path,
+      selectedIndexes.map((_, offset) => Math.min(target - 1 + offset, items.length - 1)),
+    );
+  };
+
+  const copyActionsFromPath = (path: ActionListPath, indexes: number[]) => {
+    const items = getListAtPath(actions, path);
+    const selectedIndexes = sortedUniqueIndexes(indexes, items.length);
+    if (selectedIndexes.length === 0) return;
+    setCopiedActions(cloneActions(selectedIndexes.map((index) => items[index])));
+    toast.success(`已复制 ${selectedIndexes.length} 个步骤`);
+  };
+
+  const pasteCopiedActions = (path: ActionListPath, index?: number) => {
+    if (copiedActions.length === 0) return;
+    const insertAt = index === undefined ? getListLengthAtPath(actions, path) : index + 1;
     setActionList(path, (items) => {
-      const nextIndex = direction === 'up' ? index - 1 : index + 1;
-      if (nextIndex < 0 || nextIndex >= items.length) return items;
       const next = [...items];
-      [next[index], next[nextIndex]] = [next[nextIndex], next[index]];
+      next.splice(insertAt, 0, ...cloneActions(copiedActions));
       return next;
     });
+    setSelectedIndexesForPath(
+      path,
+      copiedActions.map((_, offset) => insertAt + offset),
+    );
+    setExpandedActions((current) => ({ ...current, [actionPathKey(path, insertAt)]: true }));
+    toast.success(`已粘贴 ${copiedActions.length} 个步骤`);
   };
 
   const updateAction = (path: ActionListPath, index: number, field: string, value: unknown) => {
@@ -608,12 +762,7 @@ export function ActionFlowEditorDialog({
     );
   };
 
-  const persistCustomActionTypes = (definitions: CustomActionDefinition[]) => {
-    setCustomActionTypes(definitions);
-    saveCustomActionDefinitions(definitions);
-  };
-
-  const saveCurrentSequenceAsCustomAction = () => {
+  const saveCurrentSequenceAsCustomAction = async () => {
     const label = customActionName.trim();
     if (!label) {
       toast.error('请先填写自定义类型名称');
@@ -624,18 +773,51 @@ export function ActionFlowEditorDialog({
       return;
     }
 
-    const definition: CustomActionDefinition = {
-      id: sanitizeCustomActionId(label, customActionTypes),
-      label,
-      actions: normalizeActionTree(cloneActions(actions)),
-    };
-    persistCustomActionTypes([...customActionTypes, definition]);
-    setCustomActionName('');
-    toast.success('自定义动作类型已保存');
+    const normalizedActions = normalizeActionTree(cloneActions(actions));
+    try {
+      await createCustomAction.mutateAsync({
+        name: label,
+        type_key: '',
+        description: null,
+        enabled: true,
+        actions: normalizedActions,
+      });
+      setCustomActionName('');
+      toast.success('自定义动作类型已保存');
+    } catch (error) {
+      const detail = getApiErrorMessage(error);
+      if (shouldFallbackToLegacyCustomActions(error)) {
+        const legacyItem = saveLegacyCustomActionDefinition(label, normalizedActions);
+        if (legacyItem) {
+          setLegacyActionVersion((value) => value + 1);
+          setCustomActionName('');
+          toast.warning(
+            detail
+              ? `后端保存失败：${detail}。已临时保存到本机浏览器。`
+              : '后端保存失败，已临时保存到本机浏览器。',
+          );
+          return;
+        }
+      }
+      toast.error(detail ? `自定义动作类型保存失败：${detail}` : '自定义动作类型保存失败');
+    }
   };
 
-  const removeCustomActionType = (id: string) => {
-    persistCustomActionTypes(customActionTypes.filter((item) => item.id !== id));
+  const removeCustomActionType = async (id: string) => {
+    const definition = customActionTypes.find((item) => item.id === id);
+    if (!definition) return;
+    if (!definition.backendId) {
+      removeLegacyCustomActionDefinition(definition.id);
+      setLegacyActionVersion((value) => value + 1);
+      toast.success('本机临时动作类型已删除');
+      return;
+    }
+    try {
+      await deleteCustomAction.mutateAsync(definition.backendId);
+      toast.success('自定义动作类型已删除');
+    } catch {
+      toast.error('自定义动作类型删除失败');
+    }
   };
 
   const handleSave = async () => {
@@ -669,6 +851,16 @@ export function ActionFlowEditorDialog({
         <Button variant="outline" size="sm" className="h-8" onClick={() => addAction(path, index, 'assert')}>
           <ShieldCheck className="h-3 w-3" />
           添加断言
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8"
+          onClick={() => pasteCopiedActions(path, index)}
+          disabled={copiedActions.length === 0}
+        >
+          <ClipboardPaste className="h-3 w-3" />
+          粘贴步骤
         </Button>
       </div>
     );
@@ -1818,16 +2010,27 @@ export function ActionFlowEditorDialog({
     const isExpanded = Boolean(expandedActions[key]);
     const children = childCount(action);
     const summary = actionSummary(action);
+    const isSelected = Boolean(selectedActionKeys[key]);
+    const rowMoveTarget = moveTargets[key] || '';
 
     return (
       <div
         key={key}
-        className={`${ACTION_ROW_CLASS} ${isExpanded ? 'border-primary/50 shadow-sm' : ''} ${
-          depth > 0 ? 'bg-muted/10' : ''
+        className={`${ACTION_ROW_CLASS} ${isSelected ? 'border-primary/60 bg-primary/5' : ''} ${
+          isExpanded ? 'border-primary/50 shadow-sm' : ''
+        } ${
+          depth > 0 && !isSelected ? 'bg-muted/10' : ''
         }`}
       >
         <div className="flex items-center gap-3 px-3 py-2">
-          <div className="flex w-12 shrink-0 items-center gap-1 text-muted-foreground">
+          <div className="flex w-20 shrink-0 items-center gap-2 text-muted-foreground">
+            <input
+              type="checkbox"
+              checked={isSelected}
+              onChange={(event) => toggleActionSelection(path, index, event.target.checked)}
+              className="h-4 w-4 rounded border-input"
+              aria-label={`选择动作 #${index + 1}`}
+            />
             <GripVertical className="h-4 w-4" />
             <span className="text-xs font-medium">#{index + 1}</span>
           </div>
@@ -1861,6 +2064,33 @@ export function ActionFlowEditorDialog({
           </button>
 
           <div className="flex shrink-0 items-center gap-1">
+            <div className="hidden items-center gap-1 xl:flex">
+              <span className="inline-flex h-8 items-center rounded-md border border-input bg-muted px-2 text-xs text-muted-foreground">
+                #
+              </span>
+              <Input
+                type="number"
+                min={1}
+                max={getListLengthAtPath(actions, path)}
+                value={rowMoveTarget}
+                onChange={(event) =>
+                  setMoveTargets((current) => ({ ...current, [key]: event.target.value }))
+                }
+                className="h-8 w-16 px-2 text-xs"
+                aria-label={`动作 #${index + 1} 目标序号`}
+                placeholder="#"
+              />
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 px-2 text-xs"
+                onClick={() => moveActionsToTarget(path, [index], rowMoveTarget)}
+                disabled={!rowMoveTarget}
+                aria-label={`移动动作 #${index + 1} 到指定序号`}
+              >
+                移至
+              </Button>
+            </div>
             <Button
               variant="ghost"
               size="sm"
@@ -1886,6 +2116,7 @@ export function ActionFlowEditorDialog({
               size="icon"
               className="h-8 w-8"
               onClick={() => moveAction(path, index, 'down')}
+              disabled={index === getListLengthAtPath(actions, path) - 1}
               aria-label="下移"
             >
               <ChevronDown className="h-4 w-4" />
@@ -1893,9 +2124,31 @@ export function ActionFlowEditorDialog({
             <Button
               variant="ghost"
               size="icon"
+              className="h-8 w-8"
+              onClick={() => copyActionsFromPath(path, [index])}
+              aria-label="复制步骤"
+              title="复制步骤"
+            >
+              <Copy className="h-4 w-4" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-8 w-8"
+              onClick={() => pasteCopiedActions(path, index)}
+              disabled={copiedActions.length === 0}
+              aria-label="粘贴到此步骤后"
+              title="粘贴到此步骤后"
+            >
+              <ClipboardPaste className="h-4 w-4" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
               className="h-8 w-8 text-destructive"
               onClick={() => removeAction(path, index)}
               aria-label="删除"
+              title="删除"
             >
               <Trash2 className="h-4 w-4" />
             </Button>
@@ -1978,8 +2231,103 @@ export function ActionFlowEditorDialog({
       );
     }
 
+    const listKey = actionPathKey(path);
+    const batchMoveKey = `batch:${listKey}`;
+    const selectedIndexes = getSelectedIndexesForPath(path);
+    const allSelected = selectedIndexes.length === items.length;
+
     return (
       <div className="space-y-3">
+        <div className="flex flex-col gap-2 rounded-md border bg-muted/20 p-3 lg:flex-row lg:items-center lg:justify-between">
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={allSelected}
+              onChange={(event) =>
+                setSelectedIndexesForPath(
+                  path,
+                  event.target.checked ? items.map((_, index) => index) : [],
+                )
+              }
+              className="h-4 w-4 rounded border-input"
+            />
+            <span>{selectedIndexes.length > 0 ? `已选 ${selectedIndexes.length} 个步骤` : '选择本组步骤'}</span>
+          </label>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8"
+              onClick={() => moveSelectedActions(path, 'up')}
+              disabled={selectedIndexes.length === 0}
+            >
+              <ChevronUp className="h-3 w-3" />
+              批量上移
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8"
+              onClick={() => moveSelectedActions(path, 'down')}
+              disabled={selectedIndexes.length === 0}
+            >
+              <ChevronDown className="h-3 w-3" />
+              批量下移
+            </Button>
+            <div className="flex items-center gap-1">
+              <span className="inline-flex h-8 items-center rounded-md border border-input bg-muted px-2 text-xs text-muted-foreground">
+                #
+              </span>
+              <Input
+                type="number"
+                min={1}
+                max={items.length}
+                value={moveTargets[batchMoveKey] || ''}
+                onChange={(event) =>
+                  setMoveTargets((current) => ({ ...current, [batchMoveKey]: event.target.value }))
+                }
+                className="h-8 w-20 px-2 text-xs"
+                aria-label="批量移动目标序号"
+                placeholder="目标"
+                disabled={selectedIndexes.length === 0}
+              />
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8"
+              onClick={() => moveActionsToTarget(path, selectedIndexes, moveTargets[batchMoveKey] || '')}
+              disabled={selectedIndexes.length === 0 || !moveTargets[batchMoveKey]}
+            >
+              移至序号
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8"
+              onClick={() => copyActionsFromPath(path, selectedIndexes)}
+              disabled={selectedIndexes.length === 0}
+            >
+              <Copy className="h-3 w-3" />
+              复制所选
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-8"
+              onClick={() => setSelectedIndexesForPath(path, [])}
+              disabled={selectedIndexes.length === 0}
+            >
+              清空选择
+            </Button>
+          </div>
+        </div>
         {items.map((action, index) => renderActionCard(action, index, path))}
         <div className="rounded-md border border-dashed bg-muted/20 p-3">
           {renderAddButtons(path)}
@@ -2057,12 +2405,16 @@ export function ActionFlowEditorDialog({
                   variant="outline"
                   className="self-end"
                   onClick={saveCurrentSequenceAsCustomAction}
+                  disabled={createCustomAction.isPending}
                 >
                   <Plus className="h-4 w-4" />
                   保存为动作类型
                 </Button>
               </div>
             </div>
+            <p className="mt-2 text-xs text-muted-foreground">
+              保存后可作为模板插入；插入站点时会复制为步骤快照，后续修改模板不会自动改动已插入步骤。
+            </p>
             {customActionTypes.length > 0 && (
               <div className="mt-3 flex flex-wrap gap-2">
                 {customActionTypes.map((item) => (
@@ -2075,6 +2427,7 @@ export function ActionFlowEditorDialog({
                       type="button"
                       className="text-muted-foreground hover:text-destructive"
                       onClick={() => removeCustomActionType(item.id)}
+                      disabled={deleteCustomAction.isPending}
                       aria-label={`删除自定义动作类型 ${item.label}`}
                     >
                       ×

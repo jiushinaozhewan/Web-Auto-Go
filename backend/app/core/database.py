@@ -1,7 +1,11 @@
+import logging
+
 from sqlalchemy import create_engine
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from .config import settings
+
+logger = logging.getLogger(__name__)
 
 engine = create_engine(
     settings.DATABASE_URL,
@@ -67,9 +71,27 @@ def ensure_sqlite_schema(engine_override=None, database_url: str | None = None):
             conn.exec_driver_sql(
                 "CREATE INDEX IF NOT EXISTS ix_app_settings_key ON app_settings (key)"
             )
+            conn.exec_driver_sql(
+                """
+                CREATE TABLE IF NOT EXISTS custom_actions (
+                    id INTEGER PRIMARY KEY,
+                    name VARCHAR(100) NOT NULL,
+                    type_key VARCHAR(100) NOT NULL UNIQUE,
+                    description VARCHAR(500),
+                    actions JSON,
+                    enabled BOOLEAN DEFAULT 1,
+                    is_system BOOLEAN DEFAULT 0,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_custom_actions_type_key ON custom_actions (type_key)"
+            )
     except Exception:
         # 迁移失败不应导致服务无法启动（但可能缺少新功能字段）
-        pass
+        logger.exception("SQLite schema 兼容迁移失败，部分旧数据库字段可能不可用。")
 
 def get_db():
     db = SessionLocal()

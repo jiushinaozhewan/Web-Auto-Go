@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     MAX_CONCURRENT_TEST_EXECUTIONS: int = 2
     MAX_CONCURRENT_AUTH_VERIFICATIONS: int = 2
 
+    # 浏览器通道：auto 会优先使用本机 Chrome/Edge，失败后回退到 Playwright bundled Chromium。
+    # 可选值示例：auto, chrome, msedge, bundled
+    BROWSER_CHANNEL: str = "auto"
+
     class Config:
         case_sensitive = True
 

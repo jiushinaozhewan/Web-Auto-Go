@@ -216,3 +216,20 @@ export interface AIModelProfile {
 export interface AISettings {
   profiles: AIModelProfile[];
 }
+
+export interface CustomAction {
+  id: number;
+  name: string;
+  type_key: string;
+  description?: string | null;
+  actions: Action[];
+  enabled: boolean;
+  is_system: boolean;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface CustomActionListResponse {
+  data: CustomAction[];
+  total: number;
+}

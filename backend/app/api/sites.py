@@ -30,6 +30,7 @@ from app.core.credentials_crypto import (
 import os
 import json
 import asyncio
+import time
 from datetime import datetime
 from app.repos.log_repo import LogRepo
 from app.services.log_service import delete_artifacts_for_log, delete_artifacts_for_logs, log_to_response_dict, artifact_dir_for_log
@@ -777,7 +778,7 @@ async def pick_site_stream(
         await queue.put(final_payload)
         await queue.put(done_sentinel)
 
-    asyncio.create_task(run())
+    run_task = asyncio.create_task(run())
 
     # SSE 是长连接：避免占用依赖注入的 DB session
     try:
@@ -794,22 +795,46 @@ async def pick_site_stream(
         intro = '🔗 已进入元素拾取模式：请在后端本机打开的浏览器窗口中按住 Alt 单击页面元素'
         yield f"event: log\ndata: {json.dumps({'message': intro}, ensure_ascii=False)}\n\n"
 
-        while True:
-            try:
-                item = await asyncio.wait_for(queue.get(), timeout=10)
-            except asyncio.TimeoutError:
-                yield "event: ping\ndata: {}\n\n"
-                continue
+        try:
+            last_ping_at = time.time()
+            while True:
+                try:
+                    if await request.is_disconnected():
+                        callback("⛔ 拾取连接已断开，正在停止后台拾取任务")
+                        break
+                except Exception:
+                    pass
 
-            if item is done_sentinel:
-                break
-            if isinstance(item, str):
-                yield f"event: log\ndata: {json.dumps({'message': item}, ensure_ascii=False)}\n\n"
-            elif isinstance(item, dict) and "__pick_result__" in item:
-                # 发送拾取结果事件
-                yield f"event: pick_result\ndata: {json.dumps(item['__pick_result__'], ensure_ascii=False)}\n\n"
-            else:
-                yield f"event: done\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=1)
+                except asyncio.TimeoutError:
+                    now = time.time()
+                    if now - last_ping_at >= 10:
+                        last_ping_at = now
+                        yield "event: ping\ndata: {}\n\n"
+                    continue
+
+                if item is done_sentinel:
+                    break
+                if isinstance(item, str):
+                    yield f"event: log\ndata: {json.dumps({'message': item}, ensure_ascii=False)}\n\n"
+                elif isinstance(item, dict) and "__pick_result__" in item:
+                    # 发送拾取结果事件
+                    yield f"event: pick_result\ndata: {json.dumps(item['__pick_result__'], ensure_ascii=False)}\n\n"
+                else:
+                    yield f"event: done\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
+        finally:
+            if not run_task.done():
+                executor.cancel()
+                run_task.cancel()
+                try:
+                    await asyncio.wait_for(run_task, timeout=5)
+                except asyncio.CancelledError:
+                    pass
+                except asyncio.TimeoutError:
+                    callback("⚠️ 后台拾取任务停止超时，将由执行器清理流程继续回收")
+                except Exception:
+                    pass
 
     return StreamingResponse(
         event_stream(),
