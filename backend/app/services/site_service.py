@@ -308,7 +308,7 @@ class SiteService:
                 "pick", "extract", "extract_storage", "set_header",
                 "api_request", "solve_captcha", "group", "if",
                 "for_each", "assert", "record_failure", "record_result",
-                "find_colors", "ai_interaction",
+                "find_colors", "ai_interaction", "eval",
             ]:
                 raise InvalidSiteConfigError(
                     f"Invalid action type: {action_type}",
@@ -348,6 +348,15 @@ class SiteService:
                     raise InvalidSiteConfigError(f"{action_path} (ai_interaction) missing 'prompt'")
                 if not str(action.get("save_as") or "").strip():
                     raise InvalidSiteConfigError(f"{action_path} (ai_interaction) missing 'save_as'")
+
+            if action_type == "eval":
+                if not str(action.get("script") or "").strip():
+                    raise InvalidSiteConfigError(f"{action_path} (eval) missing 'script'")
+                eval_mode = str(action.get("mode") or "write").strip().lower()
+                if eval_mode not in ("read", "write"):
+                    raise InvalidSiteConfigError(
+                        f"{action_path} (eval) invalid 'mode' (expected read|write)"
+                    )
 
             if is_custom_action:
                 if "actions" not in action or not isinstance(action.get("actions"), list):

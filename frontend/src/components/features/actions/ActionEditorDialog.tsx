@@ -39,6 +39,7 @@ import { ActionFlowEditorDialog } from './ActionFlowEditorDialog';
 interface ActionEditorDialogProps {
   open: boolean;
   actions: Action[];
+  siteId?: number | null;
   loopCount?: number;
   actionIntervalMs?: number;
   onOpenChange: (open: boolean) => void;

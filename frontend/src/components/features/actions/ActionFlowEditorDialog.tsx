@@ -18,6 +18,7 @@ import {
   Bot,
   Clock,
   ClipboardPaste,
+  Code,
   Copy,
   Database,
   GitBranch,
@@ -39,8 +40,9 @@ import {
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
-import type { Action } from '@/types';
+import type { Action, CustomActionParam } from '@/types';
 import { CAPTCHA_ACTION_TIMEOUT_MS } from '@/lib/action-defaults';
+import { filterCustomActionsForSite } from '@/lib/custom-action-scope';
 import {
   readLegacyCustomActionDefinitions,
   removeLegacyCustomActionDefinition,
@@ -57,6 +59,7 @@ import {
 interface ActionFlowEditorDialogProps {
   open: boolean;
   actions: Action[];
+  siteId?: number | null;
   loopCount?: number;
   actionIntervalMs?: number;
   onOpenChange: (open: boolean) => void;
@@ -84,6 +87,7 @@ interface CustomActionDefinition {
   backendId?: number;
   label: string;
   actions: Action[];
+  paramsSchema?: CustomActionParam[];
 }
 
 interface ColorPoint {
@@ -107,6 +111,7 @@ const BUILTIN_ACTION_TYPES: ActionTypeDefinition[] = [
   { value: 'set_header', label: '设置请求头', icon: Settings },
   { value: 'api_request', label: 'API 请求', icon: Globe },
   { value: 'ai_interaction', label: 'AI 交互', icon: Bot },
+  { value: 'eval', label: '执行脚本(JS)', icon: Code },
   { value: 'pick', label: '元素拾取', icon: MousePointer },
   { value: 'solve_captcha', label: '识别验证码', icon: ScanText },
   { value: 'find_colors', label: '多点找色', icon: ScanText },
@@ -139,6 +144,19 @@ function cloneActions(actions: Action[]): Action[] {
   return JSON.parse(JSON.stringify(actions || []));
 }
 
+// 把后端 params_schema 规整为 {key,label,default} 列表（丢弃无 key 项）
+function normalizeParamsSchema(raw: unknown): CustomActionParam[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, any> => Boolean(item) && typeof item === 'object')
+    .map((item) => ({
+      key: String(item.key ?? ''),
+      label: typeof item.label === 'string' ? item.label : '',
+      default: item.default === undefined || item.default === null ? '' : String(item.default),
+    }))
+    .filter((item) => item.key);
+}
+
 function getActionTypeOptions(customActionTypes: CustomActionDefinition[]): ActionTypeDefinition[] {
   return [
     ...BUILTIN_ACTION_TYPES,
@@ -151,7 +169,9 @@ function getActionTypeOptions(customActionTypes: CustomActionDefinition[]): Acti
   ];
 }
 
-function getAllActionTypeDefinitions(customActionTypes: CustomActionDefinition[]): ActionTypeDefinition[] {
+function getAllActionTypeDefinitions(
+  customActionTypes: CustomActionDefinition[],
+): ActionTypeDefinition[] {
   return [...getActionTypeOptions(customActionTypes), ...STRUCTURE_ACTION_TYPES];
 }
 
@@ -166,15 +186,22 @@ function getActionTypeInfo(type: string, customActionTypes: CustomActionDefiniti
   );
 }
 
-function createAction(type: string = 'click', customActionTypes: CustomActionDefinition[] = []): Action {
+function createAction(
+  type: string = 'click',
+  customActionTypes: CustomActionDefinition[] = [],
+): Action {
   if (isCustomActionType(type)) {
     const customId = type.startsWith('custom:') ? type.slice('custom:'.length) : '';
     const definition = customActionTypes.find((item) => item.id === customId);
+    const params: Record<string, unknown> = {};
+    for (const item of definition?.paramsSchema || []) {
+      if (item.key) params[item.key] = item.default ?? '';
+    }
     return {
       type,
       action_name: definition?.label || '自定义动作',
       custom_type_label: definition?.label || '自定义动作',
-      params: {},
+      params,
       actions: cloneActions(definition?.actions || []),
     };
   }
@@ -271,6 +298,15 @@ function createAction(type: string = 'click', customActionTypes: CustomActionDef
       return { type, label: '失败项', item: '${__loop_item__}', reason: '执行失败' };
     case 'record_result':
       return { type, label: '执行结果', value: '' };
+    case 'eval':
+      return {
+        type,
+        action_name: '执行脚本',
+        mode: 'read',
+        script: '',
+        save_as: '',
+        as_result: false,
+      };
     default:
       return { type, selector: '' };
   }
@@ -281,7 +317,8 @@ function isChildKey(value: unknown): value is ChildKey {
 }
 
 function coerceItems(value: unknown): unknown[] {
-  const source = typeof value === 'string' ? value.split(/\r?\n/) : Array.isArray(value) ? value : [];
+  const source =
+    typeof value === 'string' ? value.split(/\r?\n/) : Array.isArray(value) ? value : [];
   const items: unknown[] = [];
   for (const item of source) {
     if (typeof item === 'string') {
@@ -297,9 +334,7 @@ function coerceItems(value: unknown): unknown[] {
 function itemsToText(value: unknown): string {
   if (typeof value === 'string') return value;
   if (!Array.isArray(value)) return '';
-  return value
-    .map((item) => (typeof item === 'string' ? item : JSON.stringify(item)))
-    .join('\n');
+  return value.map((item) => (typeof item === 'string' ? item : JSON.stringify(item))).join('\n');
 }
 
 function normalizeColorPoint(point: unknown): ColorPoint {
@@ -413,7 +448,11 @@ function moveActionIndexes(items: Action[], indexes: number[], direction: 'up' |
   return next;
 }
 
-function moveActionIndexesToPosition(items: Action[], indexes: number[], targetPosition: number): Action[] {
+function moveActionIndexesToPosition(
+  items: Action[],
+  indexes: number[],
+  targetPosition: number,
+): Action[] {
   const selectedIndexes = sortedUniqueIndexes(indexes, items.length);
   if (selectedIndexes.length === 0) return items;
 
@@ -425,11 +464,7 @@ function moveActionIndexesToPosition(items: Action[], indexes: number[], targetP
     remaining.length,
   );
 
-  return [
-    ...remaining.slice(0, insertAt),
-    ...selectedActions,
-    ...remaining.slice(insertAt),
-  ];
+  return [...remaining.slice(0, insertAt), ...selectedActions, ...remaining.slice(insertAt)];
 }
 
 function defaultCondition(kind: string) {
@@ -468,10 +503,14 @@ function conditionSummary(condition: unknown): string {
   if (kind === 'text_contains') {
     return `${compactValue(current.selector)} 包含 ${compactValue(current.text)}`;
   }
-  if (kind === 'context_equals') return `${compactValue(current.name)} = ${compactValue(current.value)}`;
-  if (kind === 'context_not_equals') return `${compactValue(current.name)} != ${compactValue(current.value)}`;
-  if (kind === 'template_equals') return `${compactValue(current.left)} = ${compactValue(current.right)}`;
-  if (kind === 'template_not_equals') return `${compactValue(current.left)} != ${compactValue(current.right)}`;
+  if (kind === 'context_equals')
+    return `${compactValue(current.name)} = ${compactValue(current.value)}`;
+  if (kind === 'context_not_equals')
+    return `${compactValue(current.name)} != ${compactValue(current.value)}`;
+  if (kind === 'template_equals')
+    return `${compactValue(current.left)} = ${compactValue(current.right)}`;
+  if (kind === 'template_not_equals')
+    return `${compactValue(current.left)} != ${compactValue(current.right)}`;
   return kind;
 }
 
@@ -510,9 +549,9 @@ function actionSummary(action: Action): string {
     case 'find_colors':
       return `${coerceColorPoints(action.points).length} 点，${action.match_mode === 'any' ? '任一点匹配' : '全部匹配'} → ${action.save_as || 'color_match'}`;
     case 'for_each':
-      return `${coerceItems(action.items).length} 项，变量 ${action.item_var || 'item'}，失败${action.on_error === 'stop' ? '停止' : '继续'}`;
+      return `${coerceItems(action.items).length} 项，变量 ${action.item_var || 'item'}，失败后${action.on_error === 'stop' ? '跳出循环' : '跳过本轮'}`;
     case 'group':
-      return `循环 ${action.repeat_count || 1} 次，${childCount(action)} 个步骤`;
+      return `循环 ${action.repeat_count || 1} 次，${childCount(action)} 个步骤，失败后${action.on_error === 'continue' ? '跳过本轮' : '跳出循环'}`;
     case 'if':
       return conditionSummary(action.condition);
     case 'assert':
@@ -521,6 +560,8 @@ function actionSummary(action: Action): string {
       return `${action.item || '${__loop_item__}'}：${action.reason || '执行失败'}`;
     case 'record_result':
       return `${action.label || '执行结果'} = ${compactValue(action.value, '未设置值')}`;
+    case 'eval':
+      return `${action.mode === 'read' ? '只读' : '写入'} · ${String(action.script || '').slice(0, 40) || '未设置脚本'}`;
     default:
       return action.selector || action.url || action.action_name || '未配置摘要';
   }
@@ -558,6 +599,7 @@ function shouldFallbackToLegacyCustomActions(error: unknown): boolean {
 export function ActionFlowEditorDialog({
   open,
   actions: initialActions,
+  siteId,
   loopCount: initialLoopCount,
   actionIntervalMs: initialActionIntervalMs,
   onOpenChange,
@@ -573,33 +615,32 @@ export function ActionFlowEditorDialog({
   const [copiedActions, setCopiedActions] = useState<Action[]>([]);
   const [moveTargets, setMoveTargets] = useState<Record<string, string>>({});
   const [legacyActionVersion, setLegacyActionVersion] = useState(0);
-  const { data: captchaStrategies = [], isLoading: captchaStrategiesLoading } = useCaptchaStrategies();
+  const { data: captchaStrategies = [], isLoading: captchaStrategiesLoading } =
+    useCaptchaStrategies();
   const { data: customActionsData } = useCustomActions();
   const createCustomAction = useCreateCustomAction();
   const deleteCustomAction = useDeleteCustomAction();
   useMigrateLegacyCustomActions(customActionsData?.data);
-  const customActionTypes = useMemo<CustomActionDefinition[]>(
-    () => {
-      const serverDefinitions = (customActionsData?.data || [])
-        .filter((item) => item.enabled)
-        .map((item) => ({
-          id: item.type_key,
-          backendId: item.id,
-          label: item.name,
-          actions: cloneActions(item.actions),
-        }));
-      const serverIds = new Set(serverDefinitions.map((item) => item.id));
-      const legacyDefinitions = readLegacyCustomActionDefinitions()
-        .filter((item) => item.id && !serverIds.has(item.id))
-        .map((item) => ({
-          id: item.id,
-          label: item.label,
-          actions: cloneActions(item.actions),
-        }));
-      return [...serverDefinitions, ...legacyDefinitions];
-    },
-    [customActionsData, legacyActionVersion],
-  );
+  const customActionTypes = useMemo<CustomActionDefinition[]>(() => {
+    const serverDefinitions = filterCustomActionsForSite(customActionsData?.data, siteId)
+      .filter((item) => item.enabled)
+      .map((item) => ({
+        id: item.type_key,
+        backendId: item.id,
+        label: item.name,
+        actions: cloneActions(item.actions),
+        paramsSchema: normalizeParamsSchema(item.params_schema),
+      }));
+    const serverIds = new Set(serverDefinitions.map((item) => item.id));
+    const legacyDefinitions = readLegacyCustomActionDefinitions()
+      .filter((item) => item.id && !serverIds.has(item.id))
+      .map((item) => ({
+        id: item.id,
+        label: item.label,
+        actions: cloneActions(item.actions),
+      }));
+    return [...serverDefinitions, ...legacyDefinitions];
+  }, [customActionsData?.data, legacyActionVersion, siteId]);
 
   useEffect(() => {
     if (open) {
@@ -686,7 +727,8 @@ export function ActionFlowEditorDialog({
     const nextItems = moveActionIndexes(items, [index], direction);
     if (nextItems === items) return;
     setActionListDirect(path, nextItems);
-    const nextIndex = direction === 'up' ? Math.max(index - 1, 0) : Math.min(index + 1, items.length - 1);
+    const nextIndex =
+      direction === 'up' ? Math.max(index - 1, 0) : Math.min(index + 1, items.length - 1);
     setSelectedIndexesForPath(path, [nextIndex]);
   };
 
@@ -836,19 +878,39 @@ export function ActionFlowEditorDialog({
   const renderAddButtons = (path: ActionListPath, index?: number) => {
     return (
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="outline" size="sm" className="h-8" onClick={() => addAction(path, index, 'click')}>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8"
+          onClick={() => addAction(path, index, 'click')}
+        >
           <Plus className="h-3 w-3" />
           添加动作
         </Button>
-        <Button variant="outline" size="sm" className="h-8" onClick={() => addAction(path, index, 'group')}>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8"
+          onClick={() => addAction(path, index, 'group')}
+        >
           <Repeat2 className="h-3 w-3" />
           添加循环
         </Button>
-        <Button variant="outline" size="sm" className="h-8" onClick={() => addAction(path, index, 'if')}>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8"
+          onClick={() => addAction(path, index, 'if')}
+        >
           <GitBranch className="h-3 w-3" />
           添加条件
         </Button>
-        <Button variant="outline" size="sm" className="h-8" onClick={() => addAction(path, index, 'assert')}>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8"
+          onClick={() => addAction(path, index, 'assert')}
+        >
           <ShieldCheck className="h-3 w-3" />
           添加断言
         </Button>
@@ -991,18 +1053,53 @@ export function ActionFlowEditorDialog({
     const pathKey = [...path, index].join('-') || 'root';
     if (isCustomActionType(action.type)) {
       const childPath: ActionListPath = [...path, index, 'actions'];
+      const customId = action.type.startsWith('custom:') ? action.type.slice('custom:'.length) : '';
+      const definition = customActionTypes.find((item) => item.id === customId);
+      const paramsSchema = definition?.paramsSchema || [];
+      const currentParams =
+        action.params && typeof action.params === 'object' && !Array.isArray(action.params)
+          ? (action.params as Record<string, unknown>)
+          : {};
+      const setParamValue = (key: string, value: string) =>
+        updateAction(path, index, 'params', { ...currentParams, [key]: value });
+
       return (
         <div className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-2">
-              <Label htmlFor={`${pathKey}-custom-label`}>自定义类型</Label>
-              <Input
-                id={`${pathKey}-custom-label`}
-                value={action.custom_type_label || action.action_name || ''}
-                onChange={(event) => updateAction(path, index, 'custom_type_label', event.target.value)}
-                placeholder="例如：多步骤登录"
-              />
+          <div className="space-y-2">
+            <Label htmlFor={`${pathKey}-custom-label`}>自定义类型</Label>
+            <Input
+              id={`${pathKey}-custom-label`}
+              value={action.custom_type_label || action.action_name || ''}
+              onChange={(event) =>
+                updateAction(path, index, 'custom_type_label', event.target.value)
+              }
+              placeholder="例如：多步骤登录"
+            />
+          </div>
+
+          {paramsSchema.length > 0 ? (
+            <div className="space-y-3 rounded-md border border-dashed p-3">
+              <div className="text-sm font-medium">参数</div>
+              <p className="text-xs text-muted-foreground">
+                这些值会在执行时替换动作步骤里的 <code>{'${key}'}</code> 占位。
+              </p>
+              <div className="grid gap-3 sm:grid-cols-2">
+                {paramsSchema.map((param) => (
+                  <div key={param.key} className="space-y-2">
+                    <Label htmlFor={`${pathKey}-param-${param.key}`}>
+                      {param.label || param.key}
+                    </Label>
+                    <Input
+                      id={`${pathKey}-param-${param.key}`}
+                      value={String(currentParams[param.key] ?? '')}
+                      onChange={(event) => setParamValue(param.key, event.target.value)}
+                      placeholder={param.default || `\${${param.key}}`}
+                    />
+                  </div>
+                ))}
+              </div>
             </div>
+          ) : (
             <div className="space-y-2">
               <Label htmlFor={`${pathKey}-custom-params`}>参数（JSON，可选）</Label>
               <Textarea
@@ -1023,7 +1120,7 @@ export function ActionFlowEditorDialog({
                 className="font-mono"
               />
             </div>
-          </div>
+          )}
 
           <div className="space-y-3 border-l-2 border-primary/30 pl-4">
             <div className="text-sm font-medium">自定义动作内容</div>
@@ -1047,21 +1144,30 @@ export function ActionFlowEditorDialog({
                 max={100}
                 value={String(action.repeat_count || 1)}
                 onChange={(event) =>
-                  updateAction(path, index, 'repeat_count', normalizeLoopCount(parseInt(event.target.value)))
+                  updateAction(
+                    path,
+                    index,
+                    'repeat_count',
+                    normalizeLoopCount(parseInt(event.target.value)),
+                  )
                 }
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor={`${pathKey}-group-on-error`}>失败策略</Label>
+              <Label htmlFor={`${pathKey}-group-on-error`}>循环失败处理</Label>
               <select
                 id={`${pathKey}-group-on-error`}
+                aria-describedby={`${pathKey}-group-on-error-help`}
                 className={SELECT_CLASS}
                 value={action.on_error || 'stop'}
                 onChange={(event) => updateAction(path, index, 'on_error', event.target.value)}
               >
-                <option value="stop">失败后停止</option>
-                <option value="continue">失败后继续下一轮</option>
+                <option value="stop">失败后跳出循环</option>
+                <option value="continue">失败后跳过本轮，继续下一轮</option>
               </select>
+              <p id={`${pathKey}-group-on-error-help`} className="text-xs text-muted-foreground">
+                仅当循环内动作失败时生效：跳出循环会结束整个循环；跳过本轮会忽略本轮剩余动作并进入下一轮。
+              </p>
             </div>
           </div>
 
@@ -1088,16 +1194,20 @@ export function ActionFlowEditorDialog({
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor={`${pathKey}-on-error`}>失败策略</Label>
+              <Label htmlFor={`${pathKey}-on-error`}>当前项失败处理</Label>
               <select
                 id={`${pathKey}-on-error`}
+                aria-describedby={`${pathKey}-on-error-help`}
                 className={SELECT_CLASS}
                 value={action.on_error || 'continue'}
                 onChange={(event) => updateAction(path, index, 'on_error', event.target.value)}
               >
-                <option value="continue">失败后继续</option>
-                <option value="stop">失败后停止</option>
+                <option value="continue">失败后跳过当前项，继续下一项</option>
+                <option value="stop">失败后跳出列表循环</option>
               </select>
+              <p id={`${pathKey}-on-error-help`} className="text-xs text-muted-foreground">
+                仅当当前项的循环内动作失败时生效：继续会跳过当前项剩余动作；停止会结束整个列表循环。
+              </p>
             </div>
             <div className="space-y-2">
               <Label htmlFor={`${pathKey}-max-iterations`}>最大循环次数</Label>
@@ -1119,7 +1229,9 @@ export function ActionFlowEditorDialog({
             <Textarea
               id={`${pathKey}-items`}
               value={itemsToText(action.items)}
-              onChange={(event) => updateAction(path, index, 'items', coerceItems(event.target.value))}
+              onChange={(event) =>
+                updateAction(path, index, 'items', coerceItems(event.target.value))
+              }
               rows={5}
               placeholder="每行一个值，例如：&#10;A001&#10;A002&#10;A003"
               className="font-mono"
@@ -1130,7 +1242,9 @@ export function ActionFlowEditorDialog({
             <input
               type="checkbox"
               checked={action.collect_failures !== false}
-              onChange={(event) => updateAction(path, index, 'collect_failures', event.target.checked)}
+              onChange={(event) =>
+                updateAction(path, index, 'collect_failures', event.target.checked)
+              }
               className="h-4 w-4 rounded border-input"
             />
             汇总失败项到执行结果
@@ -1149,7 +1263,11 @@ export function ActionFlowEditorDialog({
       const elsePath: ActionListPath = [...path, index, 'else'];
       return (
         <div className="space-y-4">
-          {renderConditionEditor(action.condition, (condition) => updateAction(path, index, 'condition', condition), `${pathKey}-if`)}
+          {renderConditionEditor(
+            action.condition,
+            (condition) => updateAction(path, index, 'condition', condition),
+            `${pathKey}-if`,
+          )}
           <div className="grid gap-4 lg:grid-cols-2">
             <div className="space-y-3 border-l-2 border-emerald-500/40 pl-4">
               <div className="text-sm font-medium">满足条件时</div>
@@ -1246,7 +1364,9 @@ export function ActionFlowEditorDialog({
     const setField = (field: string, value: unknown) => updateAction(path, index, field, value);
     const pathKey = actionPathKey(path, index);
     const needsSelector = ['click', 'fill', 'wait', 'extract', 'drag'].includes(action.type);
-    const needsTimeout = ['click', 'wait', 'navigate', 'extract', 'drag', 'print'].includes(action.type);
+    const needsTimeout = ['click', 'wait', 'navigate', 'extract', 'drag', 'print'].includes(
+      action.type,
+    );
     const colorPoints = coerceColorPoints(action.points);
     const setColorPoint = (pointIndex: number, patch: Partial<ColorPoint>) => {
       setField(
@@ -1292,6 +1412,69 @@ export function ActionFlowEditorDialog({
           </div>
         )}
 
+        {action.type === 'eval' && (
+          <div className="space-y-4">
+            <div className="grid gap-4 sm:grid-cols-3">
+              <div className="space-y-2">
+                <Label>执行模式</Label>
+                <select
+                  value={action.mode === 'write' ? 'write' : 'read'}
+                  onChange={(event) => setField('mode', event.target.value)}
+                  className={SELECT_CLASS}
+                >
+                  <option value="read">只读探测（诊断档）</option>
+                  <option value="write">写入执行（需确认档）</option>
+                </select>
+              </div>
+              <div className="space-y-2">
+                <Label>保存返回到变量</Label>
+                <Input
+                  value={action.save_as || ''}
+                  onChange={(event) => setField('save_as', event.target.value)}
+                  placeholder="例如：video_ready"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label>结果名称（可选）</Label>
+                <Input
+                  value={action.result_label || ''}
+                  onChange={(event) => setField('result_label', event.target.value)}
+                  placeholder="脚本结果"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label>JavaScript 脚本</Label>
+              <Textarea
+                value={action.script || ''}
+                onChange={(event) => setField('script', event.target.value)}
+                rows={6}
+                className="font-mono"
+                placeholder={
+                  "在页面上下文执行，返回值可保存。例如：document.querySelector('video')?.play()"
+                }
+              />
+            </div>
+
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={action.as_result === true}
+                onChange={(event) => setField('as_result', event.target.checked)}
+                className="h-4 w-4 rounded border-input"
+              />
+              将返回值记入执行结果
+            </label>
+
+            {action.mode === 'write' && (
+              <p className="text-xs font-medium text-red-500">
+                ⚠️ 写入模式会改动页面，将作为需确认动作：AI 候选 / 试跑路径需批准后才执行。
+              </p>
+            )}
+          </div>
+        )}
+
         {action.type === 'ai_interaction' && (
           <div className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-3">
@@ -1334,7 +1517,9 @@ export function ActionFlowEditorDialog({
                 onChange={(event) => setField('prompt', event.target.value)}
                 rows={7}
                 className="font-mono"
-                placeholder={'可以使用变量，例如：请根据 ${username} 和 ${captcha_text} 生成下一步操作建议。'}
+                placeholder={
+                  '可以使用变量，例如：请根据 ${username} 和 ${captcha_text} 生成下一步操作建议。'
+                }
               />
             </div>
 
@@ -1356,7 +1541,9 @@ export function ActionFlowEditorDialog({
                   type="number"
                   min={1}
                   value={action.token_limit || ''}
-                  onChange={(event) => setField('token_limit', parseInt(event.target.value) || undefined)}
+                  onChange={(event) =>
+                    setField('token_limit', parseInt(event.target.value) || undefined)
+                  }
                   placeholder="1000"
                 />
               </div>
@@ -1367,7 +1554,9 @@ export function ActionFlowEditorDialog({
                   min={1000}
                   step={1000}
                   value={action.timeout || ''}
-                  onChange={(event) => setField('timeout', parseInt(event.target.value) || undefined)}
+                  onChange={(event) =>
+                    setField('timeout', parseInt(event.target.value) || undefined)
+                  }
                   placeholder="30000"
                 />
               </div>
@@ -1684,7 +1873,9 @@ export function ActionFlowEditorDialog({
                   <Input
                     type="number"
                     value={action.download_timeout || ''}
-                    onChange={(event) => setField('download_timeout', parseInt(event.target.value) || undefined)}
+                    onChange={(event) =>
+                      setField('download_timeout', parseInt(event.target.value) || undefined)
+                    }
                     placeholder="30000"
                   />
                 </div>
@@ -1935,11 +2126,14 @@ export function ActionFlowEditorDialog({
                   max={300000}
                   step={1000}
                   value={action.timeout ?? ''}
-                  onChange={(event) => setField('timeout', parseInt(event.target.value) || undefined)}
+                  onChange={(event) =>
+                    setField('timeout', parseInt(event.target.value) || undefined)
+                  }
                   placeholder={String(CAPTCHA_ACTION_TIMEOUT_MS)}
                 />
                 <p className="text-xs text-muted-foreground">
-                  默认 {CAPTCHA_ACTION_TIMEOUT_MS}ms。验证码元素出现慢时可调大，用于排查是否真实超时。
+                  默认 {CAPTCHA_ACTION_TIMEOUT_MS}
+                  ms。验证码元素出现慢时可调大，用于排查是否真实超时。
                 </p>
               </div>
             </div>
@@ -1947,14 +2141,22 @@ export function ActionFlowEditorDialog({
               <div className="space-y-2">
                 <Label>{action.source?.mode === 'url' ? '图片 URL' : '验证码元素选择器'}</Label>
                 <Input
-                  value={action.source?.mode === 'url' ? action.source?.url || '' : action.source?.selector || ''}
+                  value={
+                    action.source?.mode === 'url'
+                      ? action.source?.url || ''
+                      : action.source?.selector || ''
+                  }
                   onChange={(event) =>
                     setField('source', {
                       ...(action.source || {}),
                       [action.source?.mode === 'url' ? 'url' : 'selector']: event.target.value,
                     })
                   }
-                  placeholder={action.source?.mode === 'url' ? 'https://example.com/captcha.png' : 'img.captcha'}
+                  placeholder={
+                    action.source?.mode === 'url'
+                      ? 'https://example.com/captcha.png'
+                      : 'img.captcha'
+                  }
                 />
               </div>
             )}
@@ -1964,7 +2166,10 @@ export function ActionFlowEditorDialog({
                 <Input
                   value={action.source?.context_key || ''}
                   onChange={(event) =>
-                    setField('source', { ...(action.source || {}), context_key: event.target.value })
+                    setField('source', {
+                      ...(action.source || {}),
+                      context_key: event.target.value,
+                    })
                   }
                   placeholder="captcha_base64"
                 />
@@ -1994,7 +2199,9 @@ export function ActionFlowEditorDialog({
   const renderActionCard = (action: Action, index: number, path: ActionListPath) => {
     const typeInfo = getActionTypeInfo(action.type, customActionTypes);
     const TypeIcon = typeInfo.icon;
-    const actionTypeOptions = getActionTypeOptions(customActionTypes).some((item) => item.value === action.type)
+    const actionTypeOptions = getActionTypeOptions(customActionTypes).some(
+      (item) => item.value === action.type,
+    )
       ? getActionTypeOptions(customActionTypes)
       : [
           ...getActionTypeOptions(customActionTypes),
@@ -2018,9 +2225,7 @@ export function ActionFlowEditorDialog({
         key={key}
         className={`${ACTION_ROW_CLASS} ${isSelected ? 'border-primary/60 bg-primary/5' : ''} ${
           isExpanded ? 'border-primary/50 shadow-sm' : ''
-        } ${
-          depth > 0 && !isSelected ? 'bg-muted/10' : ''
-        }`}
+        } ${depth > 0 && !isSelected ? 'bg-muted/10' : ''}`}
       >
         <div className="flex items-center gap-3 px-3 py-2">
           <div className="flex w-20 shrink-0 items-center gap-2 text-muted-foreground">
@@ -2042,9 +2247,7 @@ export function ActionFlowEditorDialog({
           <button
             type="button"
             className="min-w-0 flex-1 text-left"
-            onClick={() =>
-              setExpandedActions((current) => ({ ...current, [key]: !current[key] }))
-            }
+            onClick={() => setExpandedActions((current) => ({ ...current, [key]: !current[key] }))}
             aria-label={`切换动作 #${index + 1} 详情`}
           >
             <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -2095,7 +2298,9 @@ export function ActionFlowEditorDialog({
               variant="ghost"
               size="sm"
               className="h-8 px-2"
-              onClick={() => setExpandedActions((current) => ({ ...current, [key]: !current[key] }))}
+              onClick={() =>
+                setExpandedActions((current) => ({ ...current, [key]: !current[key] }))
+              }
               aria-label={`编辑动作 #${index + 1}`}
             >
               {isExpanded ? <ChevronUp className="h-4 w-4" /> : <Pencil className="h-4 w-4" />}
@@ -2163,7 +2368,9 @@ export function ActionFlowEditorDialog({
                   <Label>动作名称（可选）</Label>
                   <Input
                     value={action.action_name || ''}
-                    onChange={(event) => updateAction(path, index, 'action_name', event.target.value)}
+                    onChange={(event) =>
+                      updateAction(path, index, 'action_name', event.target.value)
+                    }
                     placeholder="例如：点击登录按钮"
                   />
                 </div>
@@ -2251,7 +2458,11 @@ export function ActionFlowEditorDialog({
               }
               className="h-4 w-4 rounded border-input"
             />
-            <span>{selectedIndexes.length > 0 ? `已选 ${selectedIndexes.length} 个步骤` : '选择本组步骤'}</span>
+            <span>
+              {selectedIndexes.length > 0
+                ? `已选 ${selectedIndexes.length} 个步骤`
+                : '选择本组步骤'}
+            </span>
           </label>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -2300,7 +2511,9 @@ export function ActionFlowEditorDialog({
               variant="outline"
               size="sm"
               className="h-8"
-              onClick={() => moveActionsToTarget(path, selectedIndexes, moveTargets[batchMoveKey] || '')}
+              onClick={() =>
+                moveActionsToTarget(path, selectedIndexes, moveTargets[batchMoveKey] || '')
+              }
               disabled={selectedIndexes.length === 0 || !moveTargets[batchMoveKey]}
             >
               移至序号
@@ -2363,11 +2576,15 @@ export function ActionFlowEditorDialog({
                     min={1}
                     max={100}
                     value={String(loopCount)}
-                    onChange={(event) => setLoopCount(normalizeLoopCount(parseInt(event.target.value) || 1))}
+                    onChange={(event) =>
+                      setLoopCount(normalizeLoopCount(parseInt(event.target.value) || 1))
+                    }
                     className="w-full max-w-[240px]"
                     placeholder="1"
                   />
-                  <p className="text-xs text-muted-foreground">设置为 1 表示只执行一次；最大 100。</p>
+                  <p className="text-xs text-muted-foreground">
+                    设置为 1 表示只执行一次；最大 100。
+                  </p>
                 </div>
                 <div className="space-y-2">
                   <Label>执行间隔时间（毫秒）</Label>
@@ -2377,12 +2594,16 @@ export function ActionFlowEditorDialog({
                     max={600000}
                     value={String(actionIntervalMs)}
                     onChange={(event) =>
-                      setActionIntervalMs(normalizeActionIntervalMs(parseInt(event.target.value) || 0))
+                      setActionIntervalMs(
+                        normalizeActionIntervalMs(parseInt(event.target.value) || 0),
+                      )
                     }
                     className="w-full max-w-[240px]"
                     placeholder="0"
                   />
-                  <p className="text-xs text-muted-foreground">每个动作之间的固定等待；0 表示不等待。</p>
+                  <p className="text-xs text-muted-foreground">
+                    每个动作之间的固定等待；0 表示不等待。
+                  </p>
                 </div>
               </div>
             </CardContent>

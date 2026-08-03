@@ -198,6 +198,34 @@ def test_auth_state_status_payload_rejects_failed_reuse_verification():
     assert payload["confidence"] == "low"
 
 
+def test_auth_state_status_payload_marks_manual_verification_as_inconclusive():
+    payload = sites_api._auth_state_status_payload(
+        {
+            "has_state": True,
+            "has_auth_signal": True,
+            "cookie_count": 1,
+            "matching_cookie_count": 1,
+            "origin_count": 0,
+            "local_storage_count": 0,
+            "auth_like_local_storage_count": 0,
+            "session_storage_count": 0,
+            "auth_like_session_storage_count": 0,
+            "verification_status": "needs_manual_verification",
+            "verification_reason": "第三方登录/headless 复验无法确认登录态是否真实失效。",
+            "verification_has_reusable_auth": False,
+            "warnings": [],
+        }
+    )
+
+    assert payload["has_state"] is False
+    assert payload["has_state_file"] is True
+    assert payload["has_auth_signal"] is True
+    assert payload["state_status"] == "needs_manual_verification"
+    assert payload["method"] == "storage_state"
+    assert payload["confidence"] == "medium"
+    assert "headless" in payload["warnings"][0]
+
+
 def test_verify_site_auth_state_returns_sanitized_status(monkeypatch):
     site = SimpleNamespace(
         id=42,

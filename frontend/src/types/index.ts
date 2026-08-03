@@ -48,6 +48,8 @@ export interface Action {
   strategy_id?: string;
   fallback_strategies?: string[];
   allow_manual?: boolean;
+  // M3：open shadow host 选择器链（outermost→innermost），执行端据此逐层进入 shadow
+  shadow_path?: string[];
   // 控制流
   actions?: Action[];
   then?: Action[];
@@ -59,6 +61,9 @@ export interface Action {
   on_error?: 'continue' | 'stop' | string;
   collect_failures?: boolean;
   max_iterations?: number;
+  // eval（执行脚本）：默认 read + 空脚本；write 模式按风险分档需确认
+  mode?: 'read' | 'write' | string;
+  script?: string;
   message?: string;
   label?: string;
   item?: string;
@@ -87,13 +92,7 @@ export interface Site {
     has_state?: boolean;
     has_state_file?: boolean;
     has_auth_signal?: boolean;
-    state_status?:
-      | 'verified'
-      | 'failed'
-      | 'unverified'
-      | 'unsupported'
-      | 'missing'
-      | string;
+    state_status?: 'verified' | 'failed' | 'needs_manual_verification' | 'unverified' | 'unsupported' | 'missing' | string;
     verification_checked_at?: string;
     method?: string;
     confidence?: 'high' | 'medium' | 'low' | string;
@@ -102,7 +101,7 @@ export interface Site {
     summary?: Record<string, any>;
   };
   actions: Action[];
-  loop_count?: number;  // 动作循环次数
+  loop_count?: number; // 动作循环次数
   action_interval_ms?: number; // 动作执行间隔（毫秒）
   created_at?: string;
   updated_at?: string;
@@ -217,12 +216,25 @@ export interface AISettings {
   profiles: AIModelProfile[];
 }
 
+export type BrowserChannel = 'auto' | 'chrome' | 'msedge' | 'chromium';
+
+export interface AppSettings {
+  allow_eval: boolean;
+  browser_channel: BrowserChannel;
+}
+
 export interface CustomAction {
   id: number;
   name: string;
   type_key: string;
   description?: string | null;
+  scope?: 'global' | 'site' | string;
+  site_id?: number | null;
+  source?: string | null;
+  origin_report_id?: number | null;
   actions: Action[];
+  // 变量占位定义（引用该自定义动作时按此渲染变量输入）；M4b 提供编辑 UI
+  params_schema?: Array<Record<string, any>> | null;
   enabled: boolean;
   is_system: boolean;
   created_at?: string | null;
@@ -232,4 +244,140 @@ export interface CustomAction {
 export interface CustomActionListResponse {
   data: CustomAction[];
   total: number;
+}
+
+// 自定义动作变量占位项：引用该动作时按此渲染变量输入（key 为 ${key} 占位名）
+export interface CustomActionParam {
+  key: string;
+  label?: string;
+  default?: string;
+  [key: string]: any;
+}
+
+// 导入/导出信封（与后端 custom_actions.py 的 CustomActionExport 对齐）
+export interface CustomActionExportEnvelope {
+  type: 'auto-login-v2.custom-action';
+  version: number;
+  exported_at?: string | null;
+  action: {
+    name: string;
+    type_key: string;
+    description?: string | null;
+    scope?: 'global' | 'site' | string;
+    site_id?: number | null;
+    source?: string | null;
+    origin_report_id?: number | null;
+    actions: Action[];
+    enabled: boolean;
+    params_schema?: Array<Record<string, any>> | null;
+  };
+}
+
+export interface CustomActionImportResponse {
+  imported: number;
+  data: CustomAction;
+}
+
+// 诊断报告（Phase 1 · §6）；与后端 schemas/diagnosis_report.py 对齐
+export type DiagnosisArchetype =
+  | 'native_video'
+  | 'shadow_dom'
+  | 'overlay'
+  | 'iframe'
+  | 'canvas'
+  | 'spa'
+  | 'unknown';
+
+export interface DiagnosisReport {
+  id: number;
+  site_id?: number | null;
+  execution_log_id?: number | null;
+  page_url?: string | null;
+  archetype?: DiagnosisArchetype | string | null;
+  // 证据包（皇冠资产）：只读展示，结构见后端 DiagnosisEvidence
+  evidence: Record<string, any>;
+  screenshot_path?: string | null;
+  created_at?: string | null;
+}
+
+export interface DiagnosisReportListResponse {
+  data: DiagnosisReport[];
+  total: number;
+}
+
+// AI 建议候选（Phase 2 · §7）；与后端 schemas/ai_suggestion.py 对齐。
+// 关键不变量：risk_tier 由后端 action_risk 派生，前端只读展示、绝不据 AI 自报判风险。
+export type AICandidateKind = 'selector' | 'eval' | 'action';
+
+export interface AICandidate {
+  kind: AICandidateKind | string;
+  reason?: string;
+  confidence?: number; // 0..1
+  risk_tier?: string; // 后端派生填充，不信任 AI 自报
+  // kind=selector
+  selector?: string | null;
+  shadow_path?: string[] | null;
+  // kind=eval
+  script?: string | null;
+  mode?: string | null; // read | write
+  // kind=action
+  action?: Record<string, any> | null;
+}
+
+export interface AISuggestion {
+  id: number;
+  report_id?: number | null;
+  profile_id: string;
+  model_name: string;
+  candidates: AICandidate[];
+  used_tokens: number;
+  created_at?: string | null;
+}
+
+export interface AISuggestionListResponse {
+  data: AISuggestion[];
+  total: number;
+}
+
+// dry-run 单候选结果（映射后端 DryRunCandidateResult）
+export type DryRunStatus =
+  | 'unconvertible'
+  | 'requires_approval'
+  | 'blocked'
+  | 'passed'
+  | 'failed';
+
+export interface DryRunCandidateResult {
+  index: number;
+  kind: string;
+  tier: string;
+  status: DryRunStatus | string;
+  ran: boolean;
+  requires_approval: boolean;
+  value?: any;
+  console_errors: string[];
+  error: string;
+  duration_ms: number;
+}
+
+export interface SuggestionDryRunResponse {
+  suggestion_id: number;
+  report_id?: number | null;
+  url: string;
+  results: DryRunCandidateResult[];
+}
+
+// 触发批量 dry-run 的入参：approved_indices 列出用户已确认的 execute 档候选序号（§7 人在回路）
+export interface DryRunRequest {
+  approved_indices: number[];
+  headless: boolean;
+}
+
+// 一键采纳单个候选为动作库条目的入参；execute 档需 approved=true 才放行
+export interface AdoptCandidateRequest {
+  index: number;
+  name: string;
+  description?: string | null;
+  approved: boolean;
+  scope?: 'global' | 'site' | string;
 }

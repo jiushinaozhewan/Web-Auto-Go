@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Edit3, Plus, Save, Trash2, Workflow } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { Download, Edit3, Plus, Save, Trash2, Upload, Workflow } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
@@ -11,11 +11,17 @@ import {
   useCreateCustomAction,
   useCustomActions,
   useDeleteCustomAction,
+  useExportCustomAction,
+  useImportCustomAction,
   useMigrateLegacyCustomActions,
   useUpdateCustomAction,
 } from '@/hooks/use-custom-actions';
 import { readLegacyCustomActionDefinitions } from '@/lib/custom-action-legacy';
-import type { Action, CustomAction } from '@/types';
+import {
+  getCustomActionScopeLabel,
+  getCustomActionSourceLabel,
+} from '@/lib/custom-action-scope';
+import type { Action, CustomAction, CustomActionExportEnvelope, CustomActionParam } from '@/types';
 
 const SYSTEM_ACTIONS = [
   '导航到 URL',
@@ -63,16 +69,44 @@ function getErrorMessage(error: unknown, fallback: string) {
   return fallback;
 }
 
+// 读取动作时把 params_schema 规整为可编辑的 {key,label,default} 列表
+function normalizeParamsSchema(raw: unknown): CustomActionParam[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, any> => Boolean(item) && typeof item === 'object')
+    .map((item) => ({
+      key: String(item.key ?? ''),
+      label: typeof item.label === 'string' ? item.label : '',
+      default: item.default === undefined || item.default === null ? '' : String(item.default),
+    }));
+}
+
+// 保存时清洗：丢弃无 key 的项；空数组转为 null 交给后端（可选字段）
+function serializeParamsSchema(items: CustomActionParam[]): CustomActionParam[] | null {
+  const cleaned = items
+    .map((item) => ({
+      key: item.key.trim(),
+      label: (item.label || '').trim(),
+      default: item.default ?? '',
+    }))
+    .filter((item) => item.key);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 export function ActionManagementPage() {
   const { data, isLoading } = useCustomActions();
   const createCustomAction = useCreateCustomAction();
   const updateCustomAction = useUpdateCustomAction();
   const deleteCustomAction = useDeleteCustomAction();
+  const exportCustomAction = useExportCustomAction();
+  const importCustomAction = useImportCustomAction();
   const customActions = data?.data || [];
   useMigrateLegacyCustomActions(data?.data);
   const legacyOnlyActions = useMemo(() => {
     const serverKeys = new Set(customActions.map((item) => item.type_key));
-    return readLegacyCustomActionDefinitions().filter((item) => item.id && !serverKeys.has(item.id));
+    return readLegacyCustomActionDefinitions().filter(
+      (item) => item.id && !serverKeys.has(item.id),
+    );
   }, [customActions]);
   const [editing, setEditing] = useState<CustomAction | null>(null);
   const [name, setName] = useState('');
@@ -80,9 +114,12 @@ export function ActionManagementPage() {
   const [description, setDescription] = useState('');
   const [enabled, setEnabled] = useState(true);
   const [actionsText, setActionsText] = useState(EMPTY_ACTIONS_TEXT);
+  const [paramsSchema, setParamsSchema] = useState<CustomActionParam[]>([]);
+  const importInputRef = useRef<HTMLInputElement>(null);
 
   const isEditingSystem = Boolean(editing?.is_system);
-  const busy = createCustomAction.isPending || updateCustomAction.isPending || deleteCustomAction.isPending;
+  const busy =
+    createCustomAction.isPending || updateCustomAction.isPending || deleteCustomAction.isPending;
   const enabledCount = useMemo(
     () => customActions.filter((item) => item.enabled && !item.is_system).length,
     [customActions],
@@ -95,6 +132,7 @@ export function ActionManagementPage() {
     setDescription(editing.description || '');
     setEnabled(editing.enabled);
     setActionsText(formatActions(editing.actions));
+    setParamsSchema(normalizeParamsSchema(editing.params_schema));
   }, [editing]);
 
   const resetForm = () => {
@@ -104,6 +142,7 @@ export function ActionManagementPage() {
     setDescription('');
     setEnabled(true);
     setActionsText(EMPTY_ACTIONS_TEXT);
+    setParamsSchema([]);
   };
 
   const save = async () => {
@@ -130,6 +169,7 @@ export function ActionManagementPage() {
       description: description.trim(),
       enabled,
       actions,
+      params_schema: serializeParamsSchema(paramsSchema),
     };
 
     try {
@@ -161,6 +201,51 @@ export function ActionManagementPage() {
     }
   };
 
+  const addParam = () => setParamsSchema((prev) => [...prev, { key: '', label: '', default: '' }]);
+  const updateParam = (index: number, patch: Partial<CustomActionParam>) =>
+    setParamsSchema((prev) => prev.map((item, i) => (i === index ? { ...item, ...patch } : item)));
+  const removeParam = (index: number) =>
+    setParamsSchema((prev) => prev.filter((_, i) => i !== index));
+
+  const exportAction = async (item: CustomAction) => {
+    try {
+      const envelope = await exportCustomAction.mutateAsync(item.id);
+      const blob = new Blob([JSON.stringify(envelope, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `${item.type_key || 'custom-action'}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      toast.success('已导出为 JSON 文件');
+    } catch (error) {
+      toast.error(getErrorMessage(error, '导出失败'));
+    }
+  };
+
+  const triggerImport = () => importInputRef.current?.click();
+
+  const handleImportFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = ''; // 允许再次选择同名文件
+    if (!file) return;
+    let envelope: CustomActionExportEnvelope;
+    try {
+      envelope = JSON.parse(await file.text());
+    } catch {
+      toast.error('文件不是有效的 JSON');
+      return;
+    }
+    try {
+      await importCustomAction.mutateAsync(envelope);
+      toast.success('自定义动作已导入');
+    } catch (error) {
+      toast.error(getErrorMessage(error, '导入失败'));
+    }
+  };
+
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 p-4 md:p-6">
       <div className="flex flex-col gap-2 md:flex-row md:items-end md:justify-between">
@@ -186,7 +271,10 @@ export function ActionManagementPage() {
               <CardContent>
                 <div className="flex flex-wrap gap-2">
                   {legacyOnlyActions.map((item) => (
-                    <span key={item.id} className="rounded-md border bg-muted/30 px-2 py-1 text-xs text-muted-foreground">
+                    <span
+                      key={item.id}
+                      className="rounded-md border bg-muted/30 px-2 py-1 text-xs text-muted-foreground"
+                    >
                       {item.label}
                     </span>
                   ))}
@@ -201,12 +289,17 @@ export function ActionManagementPage() {
                 <Workflow className="h-4 w-4 text-primary" />
                 系统内置动作
               </div>
-              <p className="text-sm text-muted-foreground">这些动作由执行器提供，只能在动作编辑中使用。</p>
+              <p className="text-sm text-muted-foreground">
+                这些动作由执行器提供，只能在动作编辑中使用。
+              </p>
             </CardHeader>
             <CardContent>
               <div className="flex flex-wrap gap-2">
                 {SYSTEM_ACTIONS.map((item) => (
-                  <span key={item} className="rounded-md border bg-muted/30 px-2 py-1 text-xs text-muted-foreground">
+                  <span
+                    key={item}
+                    className="rounded-md border bg-muted/30 px-2 py-1 text-xs text-muted-foreground"
+                  >
                     {item}
                   </span>
                 ))}
@@ -219,17 +312,42 @@ export function ActionManagementPage() {
               <div className="flex items-center justify-between gap-3">
                 <div>
                   <div className="font-medium">自定义动作</div>
-                  <p className="mt-1 text-sm text-muted-foreground">可编辑、删除，并会出现在动作编辑器的动作类型中。</p>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    可编辑、删除，并会出现在动作编辑器的动作类型中。
+                  </p>
                 </div>
-                <Button type="button" variant="outline" size="sm" onClick={resetForm}>
-                  <Plus className="h-4 w-4" />
-                  新建
-                </Button>
+                <div className="flex items-center gap-2">
+                  <input
+                    ref={importInputRef}
+                    type="file"
+                    accept="application/json,.json"
+                    className="hidden"
+                    onChange={handleImportFile}
+                    aria-hidden="true"
+                    tabIndex={-1}
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={triggerImport}
+                    disabled={importCustomAction.isPending}
+                  >
+                    <Upload className="h-4 w-4" />
+                    导入
+                  </Button>
+                  <Button type="button" variant="outline" size="sm" onClick={resetForm}>
+                    <Plus className="h-4 w-4" />
+                    新建
+                  </Button>
+                </div>
               </div>
             </CardHeader>
             <CardContent>
               {isLoading ? (
-                <div className="rounded-md border p-4 text-sm text-muted-foreground">正在加载动作...</div>
+                <div className="rounded-md border p-4 text-sm text-muted-foreground">
+                  正在加载动作...
+                </div>
               ) : customActions.length === 0 ? (
                 <div className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground">
                   还没有自定义动作。
@@ -244,8 +362,18 @@ export function ActionManagementPage() {
                           <span className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
                             custom:{item.type_key}
                           </span>
+                          <span className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
+                            {getCustomActionScopeLabel(item)}
+                          </span>
+                          {getCustomActionSourceLabel(item) ? (
+                            <span className="rounded-md bg-primary/10 px-2 py-0.5 text-xs text-primary">
+                              {getCustomActionSourceLabel(item)}
+                            </span>
+                          ) : null}
                           {item.is_system && (
-                            <span className="rounded-md bg-secondary px-2 py-0.5 text-xs">系统内置</span>
+                            <span className="rounded-md bg-secondary px-2 py-0.5 text-xs">
+                              系统内置
+                            </span>
                           )}
                           {!item.enabled && (
                             <span className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
@@ -258,9 +386,24 @@ export function ActionManagementPage() {
                         </p>
                       </div>
                       <div className="flex shrink-0 items-center gap-2">
-                        <Button type="button" variant="outline" size="sm" onClick={() => setEditing(item)}>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => setEditing(item)}
+                        >
                           <Edit3 className="h-3.5 w-3.5" />
                           编辑
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => exportAction(item)}
+                          disabled={exportCustomAction.isPending}
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          导出
                         </Button>
                         <Button
                           type="button"
@@ -308,7 +451,9 @@ export function ActionManagementPage() {
                 disabled={isEditingSystem}
                 placeholder="可选，例如 login_query"
               />
-              <p className="text-xs text-muted-foreground">使用时会显示为 custom:动作标识；留空会自动生成。</p>
+              <p className="text-xs text-muted-foreground">
+                使用时会显示为 custom:动作标识；留空会自动生成。
+              </p>
             </div>
             <div className="space-y-2">
               <Label htmlFor="custom-action-description">说明</Label>
@@ -323,7 +468,9 @@ export function ActionManagementPage() {
             <div className="flex items-center justify-between rounded-md border p-3">
               <div>
                 <Label htmlFor="custom-action-enabled">启用</Label>
-                <p className="text-xs text-muted-foreground">停用后不会出现在动作编辑器的新增列表中。</p>
+                <p className="text-xs text-muted-foreground">
+                  停用后不会出现在动作编辑器的新增列表中。
+                </p>
               </div>
               <Switch
                 id="custom-action-enabled"
@@ -341,6 +488,90 @@ export function ActionManagementPage() {
                 disabled={isEditingSystem}
                 className="min-h-[260px] font-mono text-xs"
               />
+            </div>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <Label>参数（引用时填写的变量）</Label>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={addParam}
+                  disabled={isEditingSystem}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  添加参数
+                </Button>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                在动作步骤里用 <code>{'${key}'}</code>{' '}
+                占位；引用该动作到站点时会按这里的定义渲染变量输入框。
+              </p>
+              {paramsSchema.length === 0 ? (
+                <div className="rounded-md border border-dashed p-3 text-center text-xs text-muted-foreground">
+                  暂无参数。无参数的动作可直接引用。
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {paramsSchema.map((param, index) => (
+                    <div
+                      key={index}
+                      className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2 rounded-md border p-2"
+                    >
+                      <div className="space-y-1">
+                        <Label className="text-xs" htmlFor={`param-key-${index}`}>
+                          变量名 key
+                        </Label>
+                        <Input
+                          id={`param-key-${index}`}
+                          value={param.key}
+                          onChange={(event) => updateParam(index, { key: event.target.value })}
+                          disabled={isEditingSystem}
+                          placeholder="username"
+                          className="h-8 font-mono text-xs"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs" htmlFor={`param-label-${index}`}>
+                          显示标签
+                        </Label>
+                        <Input
+                          id={`param-label-${index}`}
+                          value={param.label || ''}
+                          onChange={(event) => updateParam(index, { label: event.target.value })}
+                          disabled={isEditingSystem}
+                          placeholder="账号"
+                          className="h-8 text-xs"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs" htmlFor={`param-default-${index}`}>
+                          默认值
+                        </Label>
+                        <Input
+                          id={`param-default-${index}`}
+                          value={param.default || ''}
+                          onChange={(event) => updateParam(index, { default: event.target.value })}
+                          disabled={isEditingSystem}
+                          placeholder="可选"
+                          className="h-8 text-xs"
+                        />
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8 text-destructive"
+                        onClick={() => removeParam(index)}
+                        disabled={isEditingSystem}
+                        aria-label={`删除参数 #${index + 1}`}
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
             <div className="flex justify-end gap-2">
               <Button type="button" variant="outline" onClick={resetForm}>

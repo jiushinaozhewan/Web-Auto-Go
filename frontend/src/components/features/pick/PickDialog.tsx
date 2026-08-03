@@ -13,11 +13,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MousePointer } from 'lucide-react';
 import { toast } from 'sonner';
-import type { Action, CaptchaSolveResponsePayload, CaptchaStrategyInfo, Site } from '@/types';
+import type {
+  Action,
+  CaptchaSolveResponsePayload,
+  CaptchaStrategyInfo,
+  CustomAction,
+  DiagnosisReport,
+  Site,
+} from '@/types';
 import { usePickStream } from '@/hooks/use-execution';
 import { useCaptchaStrategies, useCaptchaTest } from '@/hooks/use-captcha';
+import { useCustomActions } from '@/hooks/use-custom-actions';
 import apiClient from '@/lib/api-client';
 import { CAPTCHA_ACTION_TIMEOUT_MS } from '@/lib/action-defaults';
+import { filterCustomActionsForSite, getCustomActionScope } from '@/lib/custom-action-scope';
 import { applyPickedFillValue, hasFillAction } from '@/lib/pick-actions';
 import {
   Dialog,
@@ -32,6 +41,7 @@ import { Input } from '@/components/ui/input';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Separator } from '@/components/ui/separator';
 import { Switch } from '@/components/ui/switch';
+import { AISuggestionPanel } from '@/components/features/diagnosis/AISuggestionPanel';
 
 export interface PickDialogProps {
   open: boolean;
@@ -44,6 +54,20 @@ type PickPreview = { label: string; value: string; at: string };
 
 const MAX_PICK_MINUTES = 120;
 const ACTION_TEST_TIMEOUT_MS = 12000;
+
+type PickedActionGroupKey = 'suggested' | 'featured' | 'site' | 'global';
+
+export interface PickedActionGroup {
+  key: PickedActionGroupKey;
+  title: string;
+  items: Array<{ action: Action; index: number }>;
+}
+
+type PickedCustomActionItem = {
+  action: Action;
+  customAction: CustomAction;
+  featured: boolean;
+};
 
 export type CaptchaStrategySelectionSource = 'none' | 'auto' | 'site_preferred' | 'user';
 
@@ -142,10 +166,208 @@ function pickedActionLabel(action: any): string {
   );
 }
 
-function visiblePickedActions(pickResult: any): any[] {
+function suggestedPickedActions(pickResult: any): any[] {
   const actions = Array.isArray(pickResult?.suggested_actions) ? pickResult.suggested_actions : [];
   if (pickResult?.selector !== '__window_print__') return actions;
   return actions.filter((action: any) => action?.type !== 'print' || action?.native_print_save);
+}
+
+function customActionDefaults(raw: CustomAction['params_schema']): Record<string, string> {
+  if (!Array.isArray(raw)) return {};
+  return raw.reduce<Record<string, string>>((params, item) => {
+    if (!item || typeof item !== 'object') return params;
+    const key = String(item.key ?? '').trim();
+    if (!key) return params;
+    params[key] = item.default === undefined || item.default === null ? '' : String(item.default);
+    return params;
+  }, {});
+}
+
+function customActionToPickedAction(item: CustomAction): Action | null {
+  if (!item.enabled) return null;
+  if (!item.type_key || !Array.isArray(item.actions)) return null;
+  return {
+    type: `custom:${item.type_key}`,
+    action_name: item.name,
+    custom_type_label: item.name,
+    params: customActionDefaults(item.params_schema),
+    actions: JSON.parse(JSON.stringify(item.actions)),
+  };
+}
+
+export function buildInlineDiagnosisReport({
+  responseData,
+  siteId,
+  fallbackPageUrl,
+}: {
+  responseData: any;
+  siteId?: number | null;
+  fallbackPageUrl?: string | null;
+}): DiagnosisReport | null {
+  const reportId = Number(responseData?.report_id);
+  if (!Number.isFinite(reportId) || reportId <= 0) return null;
+
+  const responseSiteId = Number(responseData?.site_id);
+  const fallbackSiteId = Number(siteId);
+  const resolvedSiteId =
+    Number.isFinite(responseSiteId) && responseSiteId > 0
+      ? responseSiteId
+      : Number.isFinite(fallbackSiteId) && fallbackSiteId > 0
+        ? fallbackSiteId
+        : null;
+
+  return {
+    id: reportId,
+    site_id: resolvedSiteId,
+    page_url: responseData?.page_url || fallbackPageUrl || null,
+    archetype: responseData?.archetype || null,
+    evidence: {},
+  };
+}
+
+export function buildCaptchaPickedAction({
+  pickResult,
+  strategyId,
+  fallbackStrategies = [],
+  saveAs = 'captcha_text',
+  allowManual = true,
+}: {
+  pickResult: any;
+  strategyId?: string | null;
+  fallbackStrategies?: string[];
+  saveAs?: string | null;
+  allowManual?: boolean;
+}): Action | null {
+  const selector = String(pickResult?.selector || '').trim();
+  const selectedStrategyId = String(strategyId || '').trim();
+  if (!selector || !selectedStrategyId) return null;
+
+  const frameSource = {
+    ...(pickResult?.frame_url ? { frame_url: String(pickResult.frame_url) } : {}),
+    ...(pickResult?.frame_name ? { frame_name: String(pickResult.frame_name) } : {}),
+    ...(typeof pickResult?.frame_index === 'number' ? { frame_index: pickResult.frame_index } : {}),
+  };
+
+  return {
+    type: 'solve_captcha',
+    timeout: CAPTCHA_ACTION_TIMEOUT_MS,
+    source: {
+      mode: 'dom',
+      selector,
+      ...frameSource,
+      attribute: 'screenshot',
+      captcha_type: 'text',
+    },
+    strategy_id: selectedStrategyId,
+    fallback_strategies: fallbackStrategies,
+    save_as: saveAs || 'captcha_text',
+    allow_manual: allowManual,
+  };
+}
+
+export function resolveCaptchaImageSource(raw: string): { base64?: string; image_url?: string } | null {
+  const value = String(raw || '').trim();
+  if (!value) return null;
+  if (/^https?:\/\//i.test(value)) return { image_url: value };
+  if (/^data:image\/[\w.+-]+;base64,/i.test(value)) return { base64: value };
+  return { base64: value };
+}
+
+export function canTestPickedAction({
+  siteId,
+  pickResult,
+  pickFinished,
+  testingActionIndex,
+  actionIndex,
+}: {
+  siteId?: number | null;
+  pickResult: unknown;
+  pickFinished: boolean;
+  testingActionIndex: number | null;
+  actionIndex: number;
+}): boolean {
+  return Boolean(siteId) && Boolean(pickResult) && !pickFinished && testingActionIndex !== actionIndex;
+}
+
+export function parseFallbackStrategies(input: string, primaryStrategyId?: string | null): string[] {
+  const primary = String(primaryStrategyId || '').trim();
+  return input
+    .split(',')
+    .map((id) => id.trim())
+    .filter((id) => id && id !== primary);
+}
+
+export function buildAvailablePickedActions(
+  pickResult: any,
+  customActions: CustomAction[] | undefined = [],
+  featuredTypeKey?: string | null,
+  siteId?: number | null,
+): Action[] {
+  return buildAvailablePickedActionGroups(
+    pickResult,
+    customActions,
+    featuredTypeKey,
+    siteId,
+  ).flatMap((group) => group.items.map((item) => item.action));
+}
+
+export function buildAvailablePickedActionGroups(
+  pickResult: any,
+  customActions: CustomAction[] | undefined = [],
+  featuredTypeKey?: string | null,
+  siteId?: number | null,
+): PickedActionGroup[] {
+  let nextIndex = 0;
+  const groups: PickedActionGroup[] = [];
+  const toItems = (actions: Action[]) =>
+    actions.map((action) => ({
+      action,
+      index: nextIndex++,
+    }));
+
+  const suggestedItems = toItems(suggestedPickedActions(pickResult));
+  if (suggestedItems.length > 0) {
+    groups.push({ key: 'suggested', title: '拾取推荐', items: suggestedItems });
+  }
+
+  const customItems = filterCustomActionsForSite(customActions, siteId)
+    .map((item) => {
+      const action = customActionToPickedAction(item);
+      if (!action) return null;
+      return {
+        action,
+        customAction: item,
+        featured: Boolean(featuredTypeKey && item.type_key === featuredTypeKey),
+      };
+    })
+    .filter((item): item is PickedCustomActionItem => item !== null);
+
+  const featuredActions = customItems
+    .filter((item) => item.featured)
+    .map((item) => item.action);
+  const siteActions = customItems
+    .filter((item) => !item.featured && getCustomActionScope(item.customAction) === 'site')
+    .map((item) => item.action);
+  const globalActions = customItems
+    .filter((item) => !item.featured && getCustomActionScope(item.customAction) === 'global')
+    .map((item) => item.action);
+
+  const featuredItems = toItems(featuredActions);
+  if (featuredItems.length > 0) {
+    groups.push({ key: 'featured', title: '新采纳动作', items: featuredItems });
+  }
+
+  const siteItems = toItems(siteActions);
+  if (siteItems.length > 0) {
+    groups.push({ key: 'site', title: '当前站点动作', items: siteItems });
+  }
+
+  const globalItems = toItems(globalActions);
+  if (globalItems.length > 0) {
+    groups.push({ key: 'global', title: '全局常用', items: globalItems });
+  }
+
+  return groups;
 }
 
 function resolveApiOrigin(): string {
@@ -182,6 +404,7 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
   const siteId = site?.id ?? 0;
   const pick = usePickStream(siteId);
   const { data: captchaStrategiesData, isLoading: strategiesLoading } = useCaptchaStrategies();
+  const { data: customActionsData } = useCustomActions();
   const captchaTest = useCaptchaTest();
   const strategyOptions: CaptchaStrategyInfo[] = useMemo(
     () => captchaStrategiesData ?? [],
@@ -218,6 +441,10 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
 
   // 原版：可清除 pickResult（例如添加 click/fill/wait 后）
   const [localPickResult, setLocalPickResult] = useState<any>(null);
+  // 2b：拾取会话内按需生成诊断报告的进行中标记
+  const [generatingDiagnosis, setGeneratingDiagnosis] = useState(false);
+  const [inlineDiagnosisReport, setInlineDiagnosisReport] = useState<DiagnosisReport | null>(null);
+  const [featuredCustomActionKey, setFeaturedCustomActionKey] = useState<string | null>(null);
 
   const status = pick.result?.status || null;
   const message = pick.result?.message || null;
@@ -230,6 +457,13 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
       '';
     return raw.trim();
   }, [localPickResult]);
+  const hasCaptchaTestImage = Boolean(resolveCaptchaImageSource(pickImageData));
+  const pickFinished = Boolean(pick.result?.status);
+  useEffect(() => {
+    setActionTestResults({});
+    setActionTestDurations({});
+    setTestingActionIndex(null);
+  }, [customActionsData?.data, featuredCustomActionKey]);
 
   const statusPill = useMemo(() => {
     const s = status || '';
@@ -293,6 +527,8 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
     setActionTestResults({});
     setActionTestDurations({});
     setTestingActionIndex(null);
+    setInlineDiagnosisReport(null);
+    setFeaturedCustomActionKey(null);
 
     startPick();
 
@@ -385,14 +621,14 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
       await onAppendAction(siteId, actionToAdd as Action);
       toast.success('操作已添加到动作列表');
 
-      // 原版逻辑：extract 立即预览；其他动作清除 pickResult
+      // 原版逻辑：extract 立即预览；验证码保留当前拾取图，其他动作清除 pickResult
       if (actionToAdd?.type === 'extract') {
         const at = new Date().toLocaleString('zh-CN');
         const label = (actionToAdd?.result_label || '执行结果').toString();
         const value = (localPickResult?.text || '').toString();
         setPickPreview({ label, value, at });
         setLiveExecutionResult({ label, value, extracted_at: at });
-      } else {
+      } else if (actionToAdd?.type !== 'solve_captcha') {
         setLocalPickResult(null);
       }
       setPickedActionName('');
@@ -510,25 +746,63 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
     }
   };
 
-  const fallbackList = useMemo(
+  const availablePickedActions = useMemo(
     () =>
-      fallbackStrategiesInput
-        .split(',')
-        .map((id) => id.trim())
-        .filter((id) => id && id !== selectedStrategyId),
-    [fallbackStrategiesInput, selectedStrategyId],
+      buildAvailablePickedActions(
+        localPickResult,
+        customActionsData?.data,
+        featuredCustomActionKey,
+        siteId,
+      ),
+    [customActionsData?.data, featuredCustomActionKey, localPickResult, siteId],
   );
+  const pickedActionGroups = useMemo(
+    () =>
+      buildAvailablePickedActionGroups(
+        localPickResult,
+        customActionsData?.data,
+        featuredCustomActionKey,
+        siteId,
+      ),
+    [customActionsData?.data, featuredCustomActionKey, localPickResult, siteId],
+  );
+
+  const handleGenerateDiagnosis = async () => {
+    if (!siteId) return;
+    setGeneratingDiagnosis(true);
+    try {
+      const response = await apiClient.post(`/sites/${siteId}/pick/diagnose`);
+      const nextReport = buildInlineDiagnosisReport({
+        responseData: response.data,
+        siteId,
+        fallbackPageUrl: localPickResult?.window?.url || site?.url || null,
+      });
+      setInlineDiagnosisReport(nextReport);
+      const reportId = nextReport?.id || 0;
+      toast.success(
+        reportId ? `已生成诊断报告 #${reportId}，可到“诊断报告”页查看` : '已生成诊断报告',
+      );
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail;
+      toast.error(
+        (typeof detail === 'string' && detail) || error?.message || '生成诊断报告失败',
+      );
+    } finally {
+      setGeneratingDiagnosis(false);
+    }
+  };
 
   const handleTestStrategy = useCallback(
     async (strategyId: string) => {
-      if (!pickImageData) {
-        toast.error('当前拾取的元素没有可用的图片数据');
+      const imageSource = resolveCaptchaImageSource(pickImageData);
+      if (!imageSource) {
+        toast.error('当前验证码没有可用于测试的图片源');
         return;
       }
       setTestingStrategyId(strategyId);
       try {
         const payload = {
-          base64: pickImageData,
+          ...imageSource,
           metadata: {
             captcha_type: localPickResult?.tag === 'img' ? 'text' : undefined,
             site_id: site?.id ?? 0,
@@ -570,7 +844,7 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
     [captchaTest, localPickResult, pickImageData, site?.id],
   );
 
-  const handleAddCaptchaAction = useCallback(async () => {
+  const handleAddCaptchaAction = useCallback(async (strategyId?: string) => {
     if (!siteId) {
       toast.error('请先选择站点');
       return;
@@ -579,37 +853,30 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
       toast.error('请先拾取目标验证码元素');
       return;
     }
-    if (!selectedStrategyId) {
+    const primaryStrategyId = String(strategyId || selectedStrategyId || '').trim();
+    if (!primaryStrategyId) {
       toast.error('请选择主策略');
       return;
     }
-    const attribute = 'screenshot';
-    const frameSource = {
-      ...(localPickResult.frame_url ? { frame_url: String(localPickResult.frame_url) } : {}),
-      ...(localPickResult.frame_name ? { frame_name: String(localPickResult.frame_name) } : {}),
-      ...(typeof localPickResult.frame_index === 'number'
-        ? { frame_index: localPickResult.frame_index }
-        : {}),
-    };
-    const actionPayload: Action = {
-      type: 'solve_captcha',
-      action_name: pickedActionName || undefined,
-      timeout: CAPTCHA_ACTION_TIMEOUT_MS,
-      source: {
-        mode: 'dom',
-        selector: localPickResult.selector,
-        ...frameSource,
-        attribute,
-        captcha_type: 'text',
-      },
-      strategy_id: selectedStrategyId,
-      fallback_strategies: fallbackList,
-      save_as: captchaSaveKey || 'captcha_text',
-      allow_manual: allowManualCaptcha,
-    };
+    const actionPayload = buildCaptchaPickedAction({
+      pickResult: localPickResult,
+      strategyId: primaryStrategyId,
+      fallbackStrategies: parseFallbackStrategies(fallbackStrategiesInput, primaryStrategyId),
+      saveAs: captchaSaveKey,
+      allowManual: allowManualCaptcha,
+    });
+    if (!actionPayload) {
+      toast.error('当前验证码识别动作不可用，请检查选择器和主策略');
+      return;
+    }
+    if (pickedActionName) {
+      actionPayload.action_name = pickedActionName;
+    }
 
     try {
       await onAppendAction(siteId, actionPayload as Action);
+      setSelectedStrategyId(primaryStrategyId);
+      setStrategySelectionSource('user');
       toast.success('验证码识别动作已添加');
       setPickedActionName('');
     } catch (error: any) {
@@ -618,7 +885,7 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
   }, [
     allowManualCaptcha,
     captchaSaveKey,
-    fallbackList,
+    fallbackStrategiesInput,
     localPickResult,
     onAppendAction,
     pickedActionName,
@@ -721,7 +988,7 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
               />
             </div>
 
-            {hasFillAction(visiblePickedActions(localPickResult)) && (
+            {hasFillAction(availablePickedActions) && (
               <div className="mb-3 space-y-1">
                 <div className="text-sm font-medium">填充值</div>
                 <Input
@@ -742,65 +1009,112 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
               <Switch checked={switchToPopup} onCheckedChange={setSwitchToPopup} />
             </div>
 
-            <div className="flex flex-wrap gap-2">
-              {visiblePickedActions(localPickResult).map((action: any, idx: number) => (
-                <div key={idx} className="flex flex-wrap items-center gap-2 rounded-md border p-2">
-                  <Button onClick={() => handleAddPickedAction(action, idx)}>
-                    {pickedActionLabel(action)}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => handleTestPickedAction(action, idx)}
-                    disabled={testingActionIndex === idx || !pick.isConnected}
-                  >
-                    {testingActionIndex === idx ? '测试中…' : `测试 ${pickedActionLabel(action)}`}
-                  </Button>
-                  {testingActionIndex === idx ? (
-                    <Button type="button" variant="outline" onClick={cancelActionTest}>
-                      取消测试
-                    </Button>
-                  ) : null}
-                  {actionTestResults[idx] ? (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span
-                        className={`text-xs ${
-                          actionTestResults[idx].status === 'success'
-                            ? 'text-green-600'
-                            : 'text-red-500'
-                        }`}
-                      >
-                        {actionTestResults[idx].message}
-                      </span>
-                      {actionTestResults[idx].downloadUrl ? (
-                        <Button asChild size="sm" variant="outline">
-                          <a
-                            href={withApiKey(toAbsoluteUrl(actionTestResults[idx].downloadUrl || ''))}
-                            target="_blank"
-                            rel="noreferrer"
-                          >
-                            下载 PDF
-                          </a>
-                        </Button>
-                      ) : null}
-                    </div>
-                  ) : null}
+            <div className="space-y-4">
+              {pickedActionGroups.length === 0 ? (
+                <div className="rounded-md border border-dashed p-4 text-sm text-muted-foreground">
+                  暂无可用操作
                 </div>
-              ))}
+              ) : (
+                pickedActionGroups.map((group) => (
+                  <div key={group.key} className="min-w-0 space-y-2">
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <span className="font-medium">{group.title}</span>
+                      <span className="text-xs text-muted-foreground">{group.items.length} 项</span>
+                    </div>
+                    <div className="grid min-w-0 gap-2 md:grid-cols-2">
+                      {group.items.map(({ action, index }) => (
+                        <div
+                          key={`${group.key}-${index}`}
+                          className="min-w-0 space-y-2 rounded-md border p-2"
+                        >
+                          {group.key === 'featured' ? (
+                            <span className="inline-flex rounded bg-emerald-100 px-1.5 py-0.5 text-xs text-emerald-700">
+                              新采纳
+                            </span>
+                          ) : null}
+                          <Button
+                            className="h-auto min-h-9 w-full min-w-0 justify-start whitespace-normal break-words text-left leading-snug"
+                            onClick={() => handleAddPickedAction(action, index)}
+                          >
+                            {pickedActionLabel(action)}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            className="h-auto min-h-9 w-full min-w-0 justify-start whitespace-normal break-words text-left leading-snug"
+                            onClick={() => handleTestPickedAction(action, index)}
+                            disabled={
+                              !canTestPickedAction({
+                                siteId,
+                                pickResult: localPickResult,
+                                pickFinished,
+                                testingActionIndex,
+                                actionIndex: index,
+                              })
+                            }
+                          >
+                            {testingActionIndex === index
+                              ? '测试中…'
+                              : `测试 ${pickedActionLabel(action)}`}
+                          </Button>
+                          {testingActionIndex === index ? (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              className="w-full justify-start"
+                              onClick={cancelActionTest}
+                            >
+                              取消测试
+                            </Button>
+                          ) : null}
+                          {actionTestResults[index] ? (
+                            <div className="flex min-w-0 flex-wrap items-center gap-2">
+                              <span
+                                className={`min-w-0 break-words text-xs ${
+                                  actionTestResults[index].status === 'success'
+                                    ? 'text-green-600'
+                                    : 'text-red-500'
+                                }`}
+                              >
+                                {actionTestResults[index].message}
+                              </span>
+                              {actionTestResults[index].downloadUrl ? (
+                                <Button asChild size="sm" variant="outline">
+                                  <a
+                                    href={withApiKey(
+                                      toAbsoluteUrl(actionTestResults[index].downloadUrl || ''),
+                                    )}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                  >
+                                    下载 PDF
+                                  </a>
+                                </Button>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
 
-            {pickImageData ? (
+            {localPickResult?.selector ? (
               <div className="mt-4 w-full max-w-3xl space-y-3 rounded-md border border-blue-200 bg-blue-50/60 p-3 dark:border-blue-900 dark:bg-blue-950/30">
                 <div className="font-medium">验证码识别策略</div>
                 <div className="flex flex-col gap-3">
-                  <div className="flex flex-col items-center gap-2">
-                    <img
-                      src={pickImageData}
-                      alt="captcha preview"
-                      className="max-h-32 rounded border bg-white object-contain p-1"
-                    />
-                    <span className="text-xs text-muted-foreground">当前拾取的验证码</span>
-                  </div>
+                  {pickImageData ? (
+                    <div className="flex flex-col items-center gap-2">
+                      <img
+                        src={pickImageData}
+                        alt="captcha preview"
+                        className="max-h-32 rounded border bg-white object-contain p-1"
+                      />
+                      <span className="text-xs text-muted-foreground">当前拾取的验证码</span>
+                    </div>
+                  ) : null}
                   {strategiesLoading ? (
                     <div className="text-sm text-muted-foreground">策略列表加载中…</div>
                   ) : strategyOptions.length === 0 ? (
@@ -843,15 +1157,26 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
                                 size="sm"
                                 className="w-full sm:w-auto"
                                 variant="outline"
+                                title={hasCaptchaTestImage ? undefined : '当前拾取结果没有可测试的验证码图片'}
                                 disabled={
-                                  !pickImageData ||
+                                  !hasCaptchaTestImage ||
                                   (captchaTest.isPending && testingStrategyId === strategy.id)
                                 }
                                 onClick={() => handleTestStrategy(strategy.id)}
                               >
                                 {captchaTest.isPending && testingStrategyId === strategy.id
                                   ? '测试中…'
-                                  : '测试'}
+                                  : hasCaptchaTestImage
+                                    ? '测试'
+                                    : '暂无图片源'}
+                              </Button>
+                              <Button
+                                size="sm"
+                                className="w-full sm:w-auto"
+                                onClick={() => void handleAddCaptchaAction(strategy.id)}
+                                disabled={!localPickResult?.selector}
+                              >
+                                使用此策略添加动作
                               </Button>
                               <Button
                                 size="sm"
@@ -901,15 +1226,25 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
                   <Switch checked={allowManualCaptcha} onCheckedChange={setAllowManualCaptcha} />
                 </div>
                 <Button
-                  onClick={handleAddCaptchaAction}
+                  onClick={() => void handleAddCaptchaAction()}
                   disabled={!selectedStrategyId || !localPickResult?.selector}
                 >
-                  添加验证码识别动作
+                  使用已选策略添加动作
                 </Button>
               </div>
             ) : null}
           </div>
         )}
+
+        {inlineDiagnosisReport ? (
+          <div className="mb-4 rounded-md border p-3">
+            <div className="mb-2 text-sm font-medium">现场 AI 建议：填写动作目的后生成候选</div>
+            <AISuggestionPanel
+              report={inlineDiagnosisReport}
+              onAdopted={(action) => setFeaturedCustomActionKey(action.type_key)}
+            />
+          </div>
+        ) : null}
 
         <div className="flex flex-wrap items-center gap-2 mb-4">
           {logId != null && (
@@ -953,6 +1288,14 @@ export function PickDialog({ open, site, onOpenChange, onAppendAction }: PickDia
                 </Button>
               ))
             : null}
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!siteId || generatingDiagnosis}
+            onClick={handleGenerateDiagnosis}
+          >
+            {generatingDiagnosis ? '生成诊断并获取 AI 建议…' : '生成诊断并获取 AI 建议'}
+          </Button>
         </div>
 
         {message ? (

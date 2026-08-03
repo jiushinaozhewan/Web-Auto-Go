@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from app.core.config import settings
 from app.core.database import engine, Base, ensure_sqlite_schema
-from app.api import captcha, custom_actions, settings as settings_api, sites, templates
+from app.api import ai_suggestions, captcha, custom_actions, diagnosis_reports, settings as settings_api, sites, templates
 from app.tasks.scheduler import scheduler
 import os
 from fastapi import Depends
@@ -92,6 +92,16 @@ app.include_router(
     custom_actions.router,
     prefix=f"{settings.API_PREFIX}/custom-actions",
     tags=["custom-actions"],
+)
+app.include_router(
+    diagnosis_reports.router,
+    prefix=f"{settings.API_PREFIX}/diagnosis-reports",
+    tags=["diagnosis-reports"],
+)
+app.include_router(
+    ai_suggestions.router,
+    prefix=f"{settings.API_PREFIX}/ai-suggestions",
+    tags=["ai-suggestions"],
 )
 
 @app.get("/")

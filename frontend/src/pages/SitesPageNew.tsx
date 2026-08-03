@@ -85,6 +85,17 @@ function getAuthStateDisplay(site: Site) {
     };
   }
 
+  if (state === 'needs_manual_verification') {
+    return {
+      label: '需人工确认',
+      className: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300',
+      title:
+        status?.warnings?.[0]
+        || status?.evidence?.[0]
+        || '第三方登录复验无法自动确认，请在可见浏览器中确认。',
+    };
+  }
+
   if (state === 'unverified') {
     return {
       label: '登录态未验证',
@@ -422,12 +433,32 @@ export function SitesPageNew() {
         return;
       }
 
-      await updateSite.mutateAsync({
-        id: site.id,
-        data: { keep_logged_in: false, login_method: 'no_persistence' },
-      });
+      const state = status?.state_status || 'missing';
       const warning = status?.warnings?.[0] || status?.evidence?.[0];
-      toast.message(warning || '未检测到可复用登录态，已自动关闭该站点的保持登录。');
+      const shouldDisableKeepLogin =
+        state === 'missing'
+        || state === 'unsupported'
+        || (!status?.has_state_file && !status?.has_auth_signal);
+
+      if (shouldDisableKeepLogin) {
+        await updateSite.mutateAsync({
+          id: site.id,
+          data: { keep_logged_in: false, login_method: 'no_persistence' },
+        });
+        toast.message(warning || '未检测到可复用登录态，已自动关闭该站点的保持登录。');
+        return;
+      }
+
+      const method = status?.method && status.method !== 'no_persistence'
+        ? status.method
+        : 'storage_state';
+      if (site.login_method !== method) {
+        await updateSite.mutateAsync({
+          id: site.id,
+          data: { keep_logged_in: true, login_method: method },
+        });
+      }
+      toast.message(warning || '已保存登录态信号，但自动复验无法确认，已保留保持登录设置。');
     } catch (error: any) {
       const detail = error?.response?.data?.detail;
       toast.error(detail || '无法确认登录态，已保留当前设置');
@@ -444,6 +475,12 @@ export function SitesPageNew() {
         toast.success('登录态验证通过');
       } else if (status.state_status === 'failed') {
         toast.error(status.warnings?.[0] || status.evidence?.[0] || '登录态已失效');
+      } else if (status.state_status === 'needs_manual_verification') {
+        toast.message(
+          status.warnings?.[0]
+          || status.evidence?.[0]
+          || '第三方登录复验无法自动确认，请在可见浏览器中确认',
+        );
       } else if (status.state_status === 'unverified') {
         toast.message(status.evidence?.[0] || '登录态尚未完成验证');
       } else {
@@ -748,6 +785,7 @@ export function SitesPageNew() {
       <ActionEditorDialog
         open={actionDialogOpen}
         actions={editingActionsSite?.actions || []}
+        siteId={editingActionsSite?.id ?? null}
         loopCount={editingActionsSite?.loop_count}
         actionIntervalMs={editingActionsSite?.action_interval_ms}
         onOpenChange={setActionDialogOpen}

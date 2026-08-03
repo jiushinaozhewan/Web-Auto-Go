@@ -78,7 +78,12 @@ def ensure_sqlite_schema(engine_override=None, database_url: str | None = None):
                     name VARCHAR(100) NOT NULL,
                     type_key VARCHAR(100) NOT NULL UNIQUE,
                     description VARCHAR(500),
+                    scope VARCHAR(20) NOT NULL DEFAULT 'global',
+                    site_id INTEGER,
+                    source VARCHAR(100),
+                    origin_report_id INTEGER,
                     actions JSON,
+                    params_schema JSON,
                     enabled BOOLEAN DEFAULT 1,
                     is_system BOOLEAN DEFAULT 0,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -88,6 +93,30 @@ def ensure_sqlite_schema(engine_override=None, database_url: str | None = None):
             )
             conn.exec_driver_sql(
                 "CREATE INDEX IF NOT EXISTS ix_custom_actions_type_key ON custom_actions (type_key)"
+            )
+
+            # custom_actions 表迁移（兼容早于 params_schema / scope 的老库）
+            rows = conn.exec_driver_sql("PRAGMA table_info('custom_actions')").fetchall()
+            col_names = {r[1] for r in rows}
+            if "params_schema" not in col_names:
+                conn.exec_driver_sql("ALTER TABLE custom_actions ADD COLUMN params_schema JSON")
+            if "scope" not in col_names:
+                conn.exec_driver_sql(
+                    "ALTER TABLE custom_actions ADD COLUMN scope VARCHAR(20) DEFAULT 'global'"
+                )
+            if "site_id" not in col_names:
+                conn.exec_driver_sql("ALTER TABLE custom_actions ADD COLUMN site_id INTEGER")
+            if "source" not in col_names:
+                conn.exec_driver_sql("ALTER TABLE custom_actions ADD COLUMN source VARCHAR(100)")
+            if "origin_report_id" not in col_names:
+                conn.exec_driver_sql(
+                    "ALTER TABLE custom_actions ADD COLUMN origin_report_id INTEGER"
+                )
+            conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_custom_actions_scope ON custom_actions (scope)"
+            )
+            conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_custom_actions_site_id ON custom_actions (site_id)"
             )
     except Exception:
         # 迁移失败不应导致服务无法启动（但可能缺少新功能字段）

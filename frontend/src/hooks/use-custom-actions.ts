@@ -6,11 +6,16 @@ import {
   removeLegacyCustomActionDefinitions,
 } from '@/lib/custom-action-legacy';
 import { queryKeys } from '@/lib/query-client';
-import type { CustomAction, CustomActionListResponse } from '@/types';
+import type {
+  CustomAction,
+  CustomActionExportEnvelope,
+  CustomActionImportResponse,
+  CustomActionListResponse,
+} from '@/types';
 
 export type CustomActionCreateRequest = Pick<
   CustomAction,
-  'name' | 'type_key' | 'description' | 'actions' | 'enabled'
+  'name' | 'type_key' | 'description' | 'actions' | 'enabled' | 'params_schema'
 >;
 export type CustomActionUpdateRequest = Partial<CustomActionCreateRequest>;
 
@@ -54,7 +59,9 @@ export function useMigrateLegacyCustomActions(customActions: CustomAction[] | un
     );
     if (pending.length === 0) return;
 
-    const signature = pending.map((item) => `${item.id}:${item.label}:${item.actions.length}`).join('|');
+    const signature = pending
+      .map((item) => `${item.id}:${item.label}:${item.actions.length}`)
+      .join('|');
     if (legacyMigrationSignatureInFlight === signature) return;
     legacyMigrationSignatureInFlight = signature;
 
@@ -64,6 +71,7 @@ export function useMigrateLegacyCustomActions(customActions: CustomAction[] | un
           name: item.label,
           type_key: item.id,
           description: LEGACY_MIGRATION_DESCRIPTION,
+          source: 'legacy_migration',
           enabled: true,
           actions: item.actions,
         });
@@ -72,7 +80,9 @@ export function useMigrateLegacyCustomActions(customActions: CustomAction[] | un
     )
       .then((results) => {
         const migratedIds = results
-          .filter((result): result is PromiseFulfilledResult<string> => result.status === 'fulfilled')
+          .filter(
+            (result): result is PromiseFulfilledResult<string> => result.status === 'fulfilled',
+          )
           .map((result) => result.value);
         if (migratedIds.length > 0) {
           removeLegacyCustomActionDefinitions(migratedIds);
@@ -128,6 +138,34 @@ export function useDeleteCustomAction() {
     mutationFn: async (id: number) => {
       await apiClient.delete(`/custom-actions/${id}`);
       return id;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.customActions.all });
+    },
+  });
+}
+
+export function useExportCustomAction() {
+  return useMutation({
+    mutationFn: async (id: number) => {
+      const response = await apiClient.get<CustomActionExportEnvelope>(
+        `/custom-actions/${id}/export`,
+      );
+      return response.data;
+    },
+  });
+}
+
+export function useImportCustomAction() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async (envelope: CustomActionExportEnvelope) => {
+      const response = await apiClient.post<CustomActionImportResponse>(
+        '/custom-actions/import',
+        envelope,
+      );
+      return response.data;
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.customActions.all });

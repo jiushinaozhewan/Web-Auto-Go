@@ -80,8 +80,53 @@ class CustomAction(Base):
     name = Column(String(100), nullable=False)
     type_key = Column(String(100), unique=True, nullable=False, index=True)
     description = Column(String(500), nullable=True)
+    scope = Column(String(20), nullable=False, default="global", index=True)
+    site_id = Column(Integer, nullable=True, index=True)
+    source = Column(String(100), nullable=True, index=True)
+    origin_report_id = Column(Integer, nullable=True, index=True)
     actions = Column(JSON, default=list)
+    params_schema = Column(JSON, nullable=True)  # 变量占位定义（可选，引用时渲染变量输入）
     enabled = Column(Boolean, default=True)
     is_system = Column(Boolean, default=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+class DiagnosisReport(Base):
+    """结构化诊断报告（Phase 1 · §6）。
+
+    存储：表存元数据 + 证据包 JSON（可查询/列表）；截图等二进制走
+    ARTIFACTS_DIR/report_{id}/ 并在 screenshot_path 存相对路径。
+    site_id / execution_log_id 均可空——报告可由按钮独立触发（无关联执行）。
+    纯新增表，由启动期 Base.metadata.create_all 建出，旧库零影响。
+    """
+
+    __tablename__ = "diagnosis_reports"
+
+    id = Column(Integer, primary_key=True, index=True)
+    site_id = Column(Integer, nullable=True, index=True)
+    execution_log_id = Column(Integer, nullable=True, index=True)
+    page_url = Column(String(1000), nullable=True)
+    archetype = Column(String(30), nullable=True, index=True)
+    evidence = Column(JSON, default=dict)  # 完整证据包（皇冠资产）
+    screenshot_path = Column(String(1000), nullable=True)  # 相对 ARTIFACTS_DIR 的截图路径
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+class AISuggestion(Base):
+    """AI 建议候选集（Phase 2 · §7）。
+
+    一次"报告 → AI → 候选"生成的落库结果。candidates 存规整后的候选数组
+    （已带派生 risk_tier，见 core/ai_suggestion.py）；raw_text 留存 AI 原文供审计/复现。
+    report_id 裸 Integer 索引引用 diagnosis_reports（与本库既有约定一致，不加 FK 约束）。
+    纯新增表，由启动期 Base.metadata.create_all 建出，旧库零影响。
+    """
+
+    __tablename__ = "ai_suggestions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    report_id = Column(Integer, nullable=True, index=True)
+    profile_id = Column(String(50), nullable=True)
+    model_name = Column(String(200), nullable=True)
+    candidates = Column(JSON, default=list)  # List[AICandidate] 序列化（含派生 risk_tier）
+    raw_text = Column(Text, nullable=True)  # AI 原始响应（审计/复现）
+    used_tokens = Column(Integer, default=0)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())

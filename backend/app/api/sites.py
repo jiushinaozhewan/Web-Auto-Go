@@ -234,10 +234,25 @@ def _auth_state_status_payload(summary: dict | bool) -> dict:
             "evidence": ["已验证可复用登录态，认证方式确认为 Storage State。"],
         }
 
+    method = "no_persistence"
+    confidence = "low"
+
     if verification_status == "failed":
         warnings = warnings + [str(summary.get("verification_reason") or "复用后未通过验证。")]
         state_status = "failed"
         evidence = warnings or ["已保存的登录态复用失败，需要重新登录验证。"]
+    elif verification_status == "needs_manual_verification":
+        warnings = warnings + [
+            str(
+                summary.get("verification_reason")
+                or "第三方登录/headless 复验无法确认登录态是否真实失效。"
+            )
+        ]
+        state_status = "needs_manual_verification"
+        evidence = warnings or ["检测到登录态信号，但第三方登录复验需要人工确认。"]
+        if has_state_file and has_auth_signal:
+            method = "storage_state"
+            confidence = "medium"
     elif has_state_file and has_auth_signal:
         state_status = "unverified"
         evidence = ["检测到登录态信号，但尚未通过复用验证。"]
@@ -254,8 +269,8 @@ def _auth_state_status_payload(summary: dict | bool) -> dict:
         "has_auth_signal": has_auth_signal,
         "state_status": state_status,
         "verification_checked_at": verification_checked_at,
-        "method": "no_persistence",
-        "confidence": "low",
+        "method": method,
+        "confidence": confidence,
         "summary": summary,
         "warnings": warnings,
         "evidence": evidence,
@@ -878,6 +893,39 @@ async def test_picked_action(site_id: int, payload: dict, db: Session = Depends(
         raise HTTPException(status_code=409, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"动作测试失败: {format_exception(exc)}")
+
+@router.post("/{site_id}/pick/diagnose")
+async def generate_pick_diagnosis(site_id: int, db: Session = Depends(get_db)):
+    """在当前拾取会话上按需生成一份结构化诊断报告（方案 §6 按钮触发）。
+
+    复用拾取会话的活 page 采证；需有正在进行的拾取会话（否则 409）。
+    返回报告 id/archetype，前端据此跳转诊断报告查看页。
+    """
+    site = db.query(Site).filter(Site.id == site_id).first()
+    if not site:
+        raise HTTPException(status_code=404, detail="Site not found")
+
+    from app.core.executor import get_pick_test_executor
+
+    executor = get_pick_test_executor(site_id)
+    if executor is None:
+        raise HTTPException(status_code=409, detail="当前没有正在进行的拾取会话")
+
+    try:
+        report = await executor.generate_diagnosis_report_now(db)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"生成诊断报告失败: {format_exception(exc)}")
+    return {
+        "status": "success",
+        "report_id": report.id,
+        "site_id": report.site_id,
+        "archetype": report.archetype,
+        "page_url": report.page_url,
+    }
 
 @router.get("/{site_id}/logs", response_model=List[ExecutionLogResponse])
 def get_site_logs(site_id: int, limit: int = 50, db: Session = Depends(get_db)):

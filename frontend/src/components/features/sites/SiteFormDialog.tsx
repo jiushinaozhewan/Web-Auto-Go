@@ -40,6 +40,13 @@ function describeAuthStateStatus(site?: Site | null): string | null {
   if (state === 'failed') {
     return status?.warnings?.[0] || status?.evidence?.[0] || '当前登录态已失效，需要重新登录验证。';
   }
+  if (state === 'needs_manual_verification') {
+    return (
+      status?.warnings?.[0]
+      || status?.evidence?.[0]
+      || '第三方登录复验无法自动确认，请在可见浏览器中确认。'
+    );
+  }
   if (state === 'unverified') {
     return status?.evidence?.[0] || '检测到登录态信号，但尚未通过复用验证。';
   }

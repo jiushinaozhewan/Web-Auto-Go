@@ -6,6 +6,8 @@ from app.core.errors import AppError
 from app.core.security import verify_api_key
 from app.schemas.custom_action import (
     CustomActionCreate,
+    CustomActionExport,
+    CustomActionImportResponse,
     CustomActionListResponse,
     CustomActionResponse,
     CustomActionUpdate,
@@ -70,3 +72,31 @@ def delete_custom_action(action_id: int, db: Session = Depends(get_db)) -> None:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except SystemCustomActionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.get("/{action_id}/export", response_model=CustomActionExport)
+def export_custom_action(action_id: int, db: Session = Depends(get_db)) -> CustomActionExport:
+    try:
+        return service.export_action(db, action_id)
+    except CustomActionNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post(
+    "/import",
+    response_model=CustomActionImportResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def import_custom_action(
+    payload: CustomActionExport,
+    db: Session = Depends(get_db),
+) -> CustomActionImportResponse:
+    try:
+        created = service.import_action(db, payload)
+        return CustomActionImportResponse(imported=1, data=created)
+    except CustomActionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except AppError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

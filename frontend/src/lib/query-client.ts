@@ -62,10 +62,27 @@ export const queryKeys = {
 
   settings: {
     ai: ['settings', 'ai'] as const,
+    app: ['settings', 'app'] as const,
   },
 
   customActions: {
     all: ['custom-actions'] as const,
     detail: (id: number) => ['custom-actions', id] as const,
+  },
+
+  diagnosisReports: {
+    all: ['diagnosis-reports'] as const,
+    list: (siteId?: number) =>
+      siteId == null
+        ? (['diagnosis-reports', 'list'] as const)
+        : (['diagnosis-reports', 'list', 'site', siteId] as const),
+    detail: (id: number) => ['diagnosis-reports', id] as const,
+  },
+
+  // AI 建议候选（Phase 2 · §7）：按报告聚合候选集
+  aiSuggestions: {
+    all: ['ai-suggestions'] as const,
+    byReport: (reportId: number) => ['ai-suggestions', 'report', reportId] as const,
+    detail: (id: number) => ['ai-suggestions', id] as const,
   },
 } as const;

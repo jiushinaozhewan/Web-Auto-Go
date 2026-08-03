@@ -5,12 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ActionFlowEditorDialog } from './ActionFlowEditorDialog';
 import { LEGACY_CUSTOM_ACTION_STORAGE_KEY } from '@/lib/custom-action-legacy';
-import type { Action } from '@/types';
+import type { Action, CustomAction } from '@/types';
 
 const customActionHooks = vi.hoisted(() => ({
   createMutateAsync: vi.fn(),
   deleteMutateAsync: vi.fn(),
-  customActionsData: { data: [], total: 0 },
+  customActionsData: { data: [] as CustomAction[], total: 0 },
   migrateLegacy: vi.fn(),
 }));
 
@@ -56,12 +56,7 @@ afterEach(() => {
 describe('ActionFlowEditorDialog', () => {
   const renderEditor = (actions: Action[], onSave = vi.fn().mockResolvedValue(undefined)) => {
     render(
-      <ActionFlowEditorDialog
-        open
-        actions={actions}
-        onOpenChange={vi.fn()}
-        onSave={onSave}
-      />,
+      <ActionFlowEditorDialog open actions={actions} onOpenChange={vi.fn()} onSave={onSave} />,
     );
     return onSave;
   };
@@ -79,12 +74,7 @@ describe('ActionFlowEditorDialog', () => {
     ];
 
     render(
-      <ActionFlowEditorDialog
-        open
-        actions={actions}
-        onOpenChange={vi.fn()}
-        onSave={onSave}
-      />,
+      <ActionFlowEditorDialog open actions={actions} onOpenChange={vi.fn()} onSave={onSave} />,
     );
 
     await user.click(screen.getByRole('button', { name: '编辑动作 #1' }));
@@ -210,6 +200,60 @@ describe('ActionFlowEditorDialog', () => {
     expect(screen.getByRole('option', { name: '学分登录' })).toBeTruthy();
   });
 
+  it('shows only global and current-site custom actions in a site editor', async () => {
+    const user = userEvent.setup();
+    customActionHooks.customActionsData = {
+      data: [
+        {
+          id: 1,
+          name: '站点 7 动作',
+          type_key: 'site_7_action',
+          scope: 'site',
+          site_id: 7,
+          enabled: true,
+          is_system: false,
+          actions: [{ type: 'eval', mode: 'read', script: 'site7()' }],
+        },
+        {
+          id: 2,
+          name: '站点 8 动作',
+          type_key: 'site_8_action',
+          scope: 'site',
+          site_id: 8,
+          enabled: true,
+          is_system: false,
+          actions: [{ type: 'eval', mode: 'read', script: 'site8()' }],
+        },
+        {
+          id: 3,
+          name: '全局动作',
+          type_key: 'global_action',
+          scope: 'global',
+          enabled: true,
+          is_system: false,
+          actions: [{ type: 'wait', condition: 'timeout', duration: 1 }],
+        },
+      ],
+      total: 3,
+    };
+
+    render(
+      <ActionFlowEditorDialog
+        open
+        siteId={7}
+        actions={[]}
+        onOpenChange={vi.fn()}
+        onSave={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: '添加动作' }));
+
+    expect(screen.getByRole('option', { name: '站点 7 动作' })).toBeTruthy();
+    expect(screen.getByRole('option', { name: '全局动作' })).toBeTruthy();
+    expect(screen.queryByRole('option', { name: '站点 8 动作' })).toBeNull();
+  });
+
   it('falls back to legacy localStorage when the backend custom action API is unavailable', async () => {
     const user = userEvent.setup();
     customActionHooks.createMutateAsync.mockRejectedValueOnce({
@@ -223,7 +267,9 @@ describe('ActionFlowEditorDialog', () => {
     await user.click(screen.getByRole('button', { name: '保存为动作类型' }));
 
     await waitFor(() => {
-      const saved = JSON.parse(window.localStorage.getItem(LEGACY_CUSTOM_ACTION_STORAGE_KEY) || '[]');
+      const saved = JSON.parse(
+        window.localStorage.getItem(LEGACY_CUSTOM_ACTION_STORAGE_KEY) || '[]',
+      );
       expect(saved).toEqual([
         expect.objectContaining({
           label: '学分登录',
@@ -253,5 +299,120 @@ describe('ActionFlowEditorDialog', () => {
     await waitFor(() => {
       expect(window.localStorage.getItem(LEGACY_CUSTOM_ACTION_STORAGE_KEY)).toBeNull();
     });
+  });
+
+  it('renders eval read-mode fields without the write-mode risk warning', async () => {
+    const user = userEvent.setup();
+    renderEditor([{ type: 'eval', mode: 'read', script: 'document.readyState' }]);
+
+    await user.click(screen.getByRole('button', { name: '编辑动作 #1' }));
+
+    const scriptInput = screen.getByPlaceholderText(/在页面上下文执行/) as HTMLTextAreaElement;
+    expect(scriptInput.value).toBe('document.readyState');
+    expect(screen.queryByText(/会改动页面/)).toBeNull();
+  });
+
+  it('shows the write-mode risk warning for a write eval action', async () => {
+    const user = userEvent.setup();
+    renderEditor([
+      { type: 'eval', mode: 'write', script: "document.querySelector('video')?.play()" },
+    ]);
+
+    await user.click(screen.getByRole('button', { name: '编辑动作 #1' }));
+
+    expect(screen.getByText(/会改动页面/)).toBeTruthy();
+  });
+
+  it('explains group failure handling as exiting or skipping the current round', async () => {
+    const user = userEvent.setup();
+    renderEditor([{ type: 'group', repeat_count: 2, on_error: 'stop', actions: [] }]);
+
+    await user.click(screen.getByRole('button', { name: '编辑动作 #1' }));
+
+    expect((screen.getByLabelText('循环失败处理') as HTMLSelectElement).value).toBe('stop');
+    expect(screen.getByRole('option', { name: '失败后跳出循环' })).toBeTruthy();
+    expect(screen.getByRole('option', { name: '失败后跳过本轮，继续下一轮' })).toBeTruthy();
+    expect(
+      screen.getByText(/仅当循环内动作失败时生效：跳出循环会结束整个循环；跳过本轮会忽略本轮剩余动作并进入下一轮/),
+    ).toBeTruthy();
+  });
+
+  it('explains for_each failure handling as stopping the list or skipping the current item', async () => {
+    const user = userEvent.setup();
+    renderEditor([{ type: 'for_each', on_error: 'continue', items: [], actions: [] }]);
+
+    await user.click(screen.getByRole('button', { name: '编辑动作 #1' }));
+
+    expect((screen.getByLabelText('当前项失败处理') as HTMLSelectElement).value).toBe('continue');
+    expect(screen.getByRole('option', { name: '失败后跳过当前项，继续下一项' })).toBeTruthy();
+    expect(screen.getByRole('option', { name: '失败后跳出列表循环' })).toBeTruthy();
+    expect(
+      screen.getByText(/仅当当前项的循环内动作失败时生效：继续会跳过当前项剩余动作；停止会结束整个列表循环/),
+    ).toBeTruthy();
+  });
+
+  it('creates eval actions with an empty read-mode script by default', async () => {
+    const user = userEvent.setup();
+    const onSave = renderEditor([]);
+
+    await user.click(screen.getByRole('button', { name: '添加动作' }));
+    await user.selectOptions(screen.getByLabelText('动作类型'), 'eval');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+
+    expect(onSave).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({
+          type: 'eval',
+          mode: 'read',
+          script: '',
+          as_result: false,
+        }),
+      ],
+      1,
+      0,
+    );
+  });
+
+  it('renders params_schema inputs when referencing a custom action and saves entered values', async () => {
+    const user = userEvent.setup();
+    customActionHooks.customActionsData = {
+      data: [
+        {
+          id: 1,
+          name: '登录宏',
+          type_key: 'login_macro',
+          description: null,
+          actions: [{ type: 'fill', selector: '#u', value: '${username}' }],
+          params_schema: [{ key: 'username', label: '账号', default: '游客' }],
+          enabled: true,
+          is_system: false,
+        },
+      ],
+      total: 1,
+    };
+
+    const onSave = renderEditor([]);
+
+    await user.click(screen.getByRole('button', { name: '添加动作' }));
+    await user.selectOptions(screen.getByLabelText('动作类型'), 'custom:login_macro');
+
+    // 按 params_schema 渲染出结构化输入（label 作标签、default 作占位/初值）
+    const usernameInput = screen.getByLabelText('账号') as HTMLInputElement;
+    expect(usernameInput.value).toBe('游客');
+
+    await user.clear(usernameInput);
+    await user.type(usernameInput, 'alice');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+
+    expect(onSave).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({
+          type: 'custom:login_macro',
+          params: expect.objectContaining({ username: 'alice' }),
+        }),
+      ],
+      1,
+      0,
+    );
   });
 });

@@ -20,6 +20,7 @@ from datetime import datetime
 from app.core.url_safety import assert_public_http_url
 from app.schemas.captcha import CaptchaMetadata, CaptchaSolveRequest
 from app.core.database import SessionLocal
+from app.core import action_risk
 from app.services.ai_client import call_openai_compatible_chat
 from app.services.ai_settings_service import add_ai_usage, get_ai_profile_for_execution
 from app.services.captcha import CaptchaSolveError, get_captcha_service
@@ -95,6 +96,11 @@ LOGIN_FORM_SELECTORS = (
     'input[name="password"]',
     'input[autocomplete="current-password"]',
 )
+AUTH_VERIFICATION_NEEDS_MANUAL = "needs_manual_verification"
+AUTH_MANUAL_VERIFICATION_REASON = (
+    "复用验证进入登录/第三方登录页面，headless 无法确认登录态是否真实失效。"
+    "请在可见浏览器中复验，或配置登录态成功/失败断言。"
+)
 
 
 def _hostname_for_url(url: str | None) -> str:
@@ -167,6 +173,7 @@ def auth_reuse_verification_from_observation(
     has_failure_signal: bool = False,
     success_selector_configured: bool = False,
     failure_selector_configured: bool = False,
+    soft_fail_login_form: bool = False,
 ) -> Dict[str, Any]:
     final_url_text = str(final_url or "")
     login_url_text = str(login_url or "")
@@ -192,6 +199,17 @@ def auth_reuse_verification_from_observation(
         }
 
     if has_login_form or looks_like_login_url:
+        if (
+            soft_fail_login_form
+            and not success_selector_configured
+            and not failure_selector_configured
+        ):
+            return {
+                "status": AUTH_VERIFICATION_NEEDS_MANUAL,
+                "has_reusable_auth": False,
+                "final_url": final_url_text,
+                "reason": AUTH_MANUAL_VERIFICATION_REASON,
+            }
         return {
             "status": "failed",
             "has_reusable_auth": False,
@@ -535,6 +553,7 @@ async def auth_reuse_verification_for_page(
     login_url: str | None = None,
     success_selector: str | None = None,
     failure_selector: str | None = None,
+    soft_fail_login_form: bool = False,
 ) -> Dict[str, Any]:
     success_selector_text = _normalized_optional_text(success_selector)
     failure_selector_text = _normalized_optional_text(failure_selector)
@@ -554,6 +573,7 @@ async def auth_reuse_verification_for_page(
         ),
         success_selector_configured=bool(success_selector_text),
         failure_selector_configured=bool(failure_selector_text),
+        soft_fail_login_form=soft_fail_login_form,
     )
 
 
@@ -625,6 +645,7 @@ async def _verify_persistent_auth_state_for_site_unlocked(
             login_url=login_url,
             success_selector=success_selector,
             failure_selector=failure_selector,
+            soft_fail_login_form=True,
         )
     except Exception as exc:
         if page is not None:
@@ -633,6 +654,7 @@ async def _verify_persistent_auth_state_for_site_unlocked(
                 login_url=login_url,
                 success_selector=success_selector,
                 failure_selector=failure_selector,
+                soft_fail_login_form=True,
             )
             if observed.get("status") == "failed":
                 verification = observed
@@ -693,6 +715,58 @@ def persistent_auth_state_has_credentials(site_id: int, expected_url: str | None
     return bool(
         persistent_auth_state_summary(site_id, expected_url=expected_url).get("has_auth_signal")
     )
+
+
+def _diagnosis_auth_state(site_id: int | None) -> Dict[str, Any] | None:
+    """为诊断报告派生脱敏登录态摘要（证据包 §6 · auth_state，best-effort）。
+
+    复用 persistent_auth_state_summary：只含 cookie/localStorage 计数、origin、
+    verification 元数据，**无明文 cookie/token 值**，可安全写入报告证据 JSON。
+    site_id 缺失或读取失败一律返回 None，绝不让登录态采集拖累报告生成。
+    """
+    if not site_id:
+        return None
+    try:
+        return persistent_auth_state_summary(int(site_id))
+    except Exception:
+        return None
+
+
+def _attach_console_capture(page: Any, *, limit: int = 50) -> List[str]:
+    """附加只读控制台错误捕获，返回有界缓冲（证据包 §6 · console_errors）。
+
+    只收 error 级 console 消息与未捕获 pageerror；末 limit 条滚动保留以控开销。
+    全程 best-effort：page 不支持 on()、回调异常都静默吞下，绝不影响主执行流程。
+    返回的列表由监听闭包持续追加；调用方在生成报告时读取其快照即可。
+    """
+    buffer: List[str] = []
+
+    def _push(text: str) -> None:
+        try:
+            if not text:
+                return
+            buffer.append(text)
+            if len(buffer) > limit:
+                del buffer[0]
+        except Exception:
+            pass
+
+    def _on_console(msg: Any) -> None:
+        try:
+            if getattr(msg, "type", None) == "error":
+                _push(str(getattr(msg, "text", "") or ""))
+        except Exception:
+            pass
+
+    def _on_pageerror(err: Any) -> None:
+        _push(str(err))
+
+    try:
+        page.on("console", _on_console)
+        page.on("pageerror", _on_pageerror)
+    except Exception:
+        pass
+    return buffer
 
 
 def format_exception(e: BaseException) -> str:
@@ -805,6 +879,21 @@ async def normalize_browser_endpoint(raw_endpoint: str) -> str:
     )
 
 
+def resolve_browser_channels(preferred: str | None) -> list[str | None]:
+    """把首选浏览器通道解析为按优先级尝试的通道列表（末位 None=bundled chromium 兜底）。
+
+    - ``auto`` / 空 → chrome → msedge → bundled
+    - ``bundled`` / ``chromium`` / ``playwright`` → 仅 bundled
+    - 指定通道 → 该通道 → bundled 兜底
+    """
+    channel = str(preferred or "auto").strip().lower()
+    if channel in ("", "auto"):
+        return ["chrome", "msedge", None]
+    if channel in ("bundled", "chromium", "playwright"):
+        return [None]
+    return [channel, None]
+
+
 class ActionExecutor:
     """动作执行引擎"""
 
@@ -815,6 +904,45 @@ class ActionExecutor:
         self._active_credentials: Dict[str, Any] = {}
         self._pick_test_enabled = False
         self._action_test_lock = asyncio.Lock()
+        # 执行来源与 eval 开关：由 execute_site 按调用来源与 AppSetting 刷新
+        self._execution_source = action_risk.SOURCE_SAVED_FLOW
+        self._eval_enabled = False
+        # 全局浏览器通道（AppSetting）；None=未显式配置，由 execute_site 刷新
+        self._browser_channel: str | None = None
+
+    def _load_eval_enabled(self) -> bool:
+        """读取全局开关 allow_eval（AppSetting，默认关闭）。
+
+        复用 app_settings_service 作为单一真相源；读取失败（无表 / 无 DB）时默认拒绝，
+        避免发布环境配置异常时 fail-open。
+        """
+        try:
+            from app.services.app_settings_service import get_allow_eval
+
+            db = SessionLocal()
+            try:
+                return get_allow_eval(db)
+            finally:
+                db.close()
+        except Exception:
+            return False
+
+    def _load_browser_channel(self) -> str | None:
+        """读取全局浏览器通道设置（AppSetting）。
+
+        复用 app_settings_service 单一真相源；未显式配置或读取失败时返回 None，
+        交由 execute_site 回落静态 config 默认，保持既有行为不变。
+        """
+        try:
+            from app.services.app_settings_service import get_browser_channel_setting
+
+            db = SessionLocal()
+            try:
+                return get_browser_channel_setting(db)
+            finally:
+                db.close()
+        except Exception:
+            return None
 
     def _binding_source_value(self, source: Any, key: str) -> Any:
         if isinstance(source, dict):
@@ -863,6 +991,26 @@ class ActionExecutor:
             if value not in (None, ""):
                 enriched[key] = value
         return enriched
+
+    async def _capture_pick_element_image(self, source: Any, selector: str) -> str | None:
+        """补齐非 img 验证码容器的测试图片源。"""
+        if not selector:
+            return None
+        frame = self._binding_source_value(source, "frame")
+        page = self._binding_source_value(source, "page")
+        target = frame or page
+        if target is None:
+            return None
+
+        try:
+            locator = target.locator(selector).first
+            image_bytes = await locator.screenshot(type="png", timeout=1500)
+            if not image_bytes:
+                return None
+            encoded = base64.b64encode(image_bytes).decode("ascii")
+            return f"data:image/png;base64,{encoded}"
+        except Exception:
+            return None
 
     def _persistent_auth_state_path(self, site_config: Dict[str, Any]) -> str | None:
         if not bool(site_config.get("keep_logged_in", False)):
@@ -913,8 +1061,9 @@ class ActionExecutor:
             raise ValueError("测试动作必须是对象")
 
         action_type = str(action.get("type") or "")
-        allowed_types = {"click", "fill", "wait", "delay", "drag", "extract", "print"}
-        if action_type not in allowed_types:
+        allowed_types = {"click", "fill", "wait", "delay", "drag", "extract", "print", "solve_captcha"}
+        is_custom_action = self._is_custom_action(action)
+        if action_type not in allowed_types and not is_custom_action:
             raise ValueError(f"不支持即时测试的动作类型: {action_type or 'unknown'}")
 
         page = self._active_page
@@ -927,10 +1076,22 @@ class ActionExecutor:
             started_at = time.perf_counter()
             timeout_ms = self._pick_action_test_timeout_ms(action)
             try:
-                next_page = await asyncio.wait_for(
-                    self._execute_action(page, dict(action), self._active_credentials or {}),
-                    timeout=timeout_ms / 1000,
-                )
+                action_to_test = dict(action)
+                if is_custom_action:
+                    next_page = await asyncio.wait_for(
+                        self._execute_actions(
+                            page,
+                            [action_to_test],
+                            self._active_credentials or {},
+                            action_interval_ms=0,
+                        ),
+                        timeout=timeout_ms / 1000,
+                    )
+                else:
+                    next_page = await asyncio.wait_for(
+                        self._execute_action(page, action_to_test, self._active_credentials or {}),
+                        timeout=timeout_ms / 1000,
+                    )
             except asyncio.TimeoutError as exc:
                 raise RuntimeError(
                     f"动作测试超时（等待 {timeout_ms}ms）。已停止本次测试，拾取页面可继续操作。"
@@ -1099,6 +1260,29 @@ class ActionExecutor:
 
         return self._merge_selector_candidates(original, candidates)
 
+    def _shadow_scoped_locator(self, target: Any, candidate: str, action: Dict[str, Any]) -> Any:
+        """按 shadow_path（host 链）逐层进入开放 shadow，返回定位到 candidate 的 Locator。
+
+        - 仅当 action 携带非空 shadow_path 列表时启用：
+          target.locator(host1)...locator(hostN).locator(candidate).first。
+          Playwright 的 locator 链对开放 shadow 可逐层穿透，用于结构型选择器的精确定位/消歧。
+        - 无 shadow_path 时返回 None，调用方沿用原字符串 API（零行为回归）。
+        """
+        shadow_path = action.get("shadow_path")
+        if not isinstance(shadow_path, list) or not shadow_path:
+            return None
+        loc = target
+        applied = 0
+        for host_sel in shadow_path:
+            if not isinstance(host_sel, str) or not host_sel.strip():
+                continue
+            loc = loc.locator(host_sel)
+            applied += 1
+        if applied == 0:
+            return None
+        loc = loc.locator(candidate)
+        return getattr(loc, "first", loc)
+
     def _normalize_click_position(self, action: Dict[str, Any]) -> dict[str, float] | None:
         raw = action.get("click_position")
         if not isinstance(raw, dict):
@@ -1192,6 +1376,90 @@ class ActionExecutor:
 
         raise ValueError(f"无法找到拾取时所在 iframe/frame: url={frame_url or '-'}, name={frame_name or '-'}")
 
+    async def generate_diagnosis_report_now(self, db) -> "DiagnosisReport":
+        """在当前拾取会话的活 page 上按需采证并生成一份诊断报告（方案 §6 按钮触发）。
+
+        与失败时静默触发的 _maybe_generate_diagnosis_report 不同：本方法供拾取 UI 的
+        "生成诊断报告"按钮显式调用，成功返回落库报告、失败向上抛错（由端点转 4xx）。
+        db 由调用端点提供并管理会话；采证/截图逻辑与自动触发保持一致。
+        """
+        if not self._pick_test_enabled:
+            raise RuntimeError("当前没有正在进行的拾取会话")
+        page = self._active_page
+        if page is None:
+            raise RuntimeError("当前拾取页面尚未就绪")
+
+        from app.core.diagnosis_probe import collect_evidence
+        from app.services.diagnosis_report_service import DiagnosisReportService
+
+        try:
+            site_id = int(self.context_vars.get("__site_id__") or 0) or None
+        except Exception:
+            site_id = None
+        evidence = await collect_evidence(
+            page,
+            auth_state=_diagnosis_auth_state(site_id),
+            console_errors=getattr(self, "_active_console_errors", None),
+        )
+        try:
+            screenshot_bytes = await page.screenshot(full_page=True)
+        except Exception:
+            screenshot_bytes = None
+        return DiagnosisReportService().build_report(
+            db, evidence, site_id=site_id, screenshot_bytes=screenshot_bytes,
+        )
+
+    async def _maybe_generate_diagnosis_report(
+        self, page, *, console_errors: List[str] | None = None
+    ) -> None:
+        """执行失败时采集证据包并落库（Phase 1 · §6 生成触发）。
+
+        best-effort：任何环节失败只记 debug 日志，绝不影响原始失败流程。
+        db 会话自建自闭；截图以字节交给 service 走表+artifact 混合存储。
+        console_errors 为执行期滚动捕获的控制台错误缓冲（可空）；auth_state 由
+        site_id 派生的脱敏登录态摘要——共同补全证据包（§6 皇冠资产）。
+        """
+        import logging as _logging
+
+        _log = _logging.getLogger(__name__)
+        try:
+            from app.core.database import SessionLocal
+            from app.core.diagnosis_probe import collect_evidence
+            from app.services.diagnosis_report_service import DiagnosisReportService
+
+            try:
+                site_id = int(self.context_vars.get("__site_id__") or 0) or None
+            except Exception:
+                site_id = None
+
+            evidence = await collect_evidence(
+                page,
+                auth_state=_diagnosis_auth_state(site_id),
+                console_errors=console_errors,
+            )
+            try:
+                screenshot_bytes = await page.screenshot(full_page=True)
+            except Exception:
+                screenshot_bytes = None
+
+            db = SessionLocal()
+            try:
+                report = DiagnosisReportService().build_report(
+                    db,
+                    evidence,
+                    site_id=site_id,
+                    screenshot_bytes=screenshot_bytes,
+                )
+                _log.info(
+                    "已生成诊断报告 #%s（archetype=%s）",
+                    report.id,
+                    report.archetype,
+                )
+            finally:
+                db.close()
+        except Exception:
+            _log.debug("生成诊断报告失败（已忽略）", exc_info=True)
+
     async def execute_site(
         self,
         site_config: Dict[str, Any],
@@ -1200,6 +1468,7 @@ class ActionExecutor:
         pick_callback=None,
         artifact_dir: str | None = None,
         trace_enabled: bool = False,
+        execution_source: str = "saved_flow",
     ) -> Dict[str, Any]:
         """执行网站自动化任务
 
@@ -1209,6 +1478,8 @@ class ActionExecutor:
             callback: 日志回调函数
             artifact_dir: 调试产物输出目录（trace/截图等）
             trace_enabled: 是否开启 Playwright tracing（建议仅测试模式开启）
+            execution_source: 执行来源（saved_flow=用户已保存流程，视为已批准；
+                ai_candidate/dry_run=AI 候选或试跑，execute 档需批准）
         """
         # 避免同一个执行器复用时状态污染
         self.context_vars = {}
@@ -1216,6 +1487,11 @@ class ActionExecutor:
         self._active_page = None
         self._active_credentials = dict(site_config.get("credentials") or {})
         self._pick_test_enabled = False
+        # 执行来源决定风险强制策略；allow_eval 全局开关控制 eval 动作
+        source = str(execution_source or action_risk.SOURCE_SAVED_FLOW).strip()
+        self._execution_source = source or action_risk.SOURCE_SAVED_FLOW
+        self._eval_enabled = self._load_eval_enabled()
+        self._browser_channel = self._load_browser_channel()
         if artifact_dir:
             self.context_vars["__artifact_dir__"] = artifact_dir
         try:
@@ -1301,6 +1577,7 @@ class ActionExecutor:
                 browser = None
                 context = None
                 page: Page | None = None
+                diag_console_errors: List[str] | None = None
                 tracing_started = False
                 artifacts: Dict[str, str] = {}
                 remote_browser = False
@@ -1338,17 +1615,13 @@ class ActionExecutor:
                         ]
                         if not headless:
                             launch_args.append("--start-maximized")
-                        preferred_channel = str(
+                        preferred_channel = (
                             site_config.get("browser_channel")
+                            or getattr(self, "_browser_channel", None)
                             or getattr(settings, "BROWSER_CHANNEL", "auto")
                             or "auto"
-                        ).strip().lower()
-                        if preferred_channel in ("", "auto"):
-                            browser_channels: list[str | None] = ["chrome", "msedge", None]
-                        elif preferred_channel in ("bundled", "chromium", "playwright"):
-                            browser_channels = [None]
-                        else:
-                            browser_channels = [preferred_channel, None]
+                        )
+                        browser_channels = resolve_browser_channels(preferred_channel)
 
                         last_launch_error: Exception | None = None
                         for browser_channel in browser_channels:
@@ -1404,6 +1677,8 @@ class ActionExecutor:
 
                     page = await asyncio.wait_for(context.new_page(), timeout=30)
                     self._active_page = page
+                    # 执行期滚动捕获控制台错误，供失败时诊断报告证据包（§6 · console_errors）
+                    diag_console_errors = _attach_console_capture(page)
 
                     # tracing（测试模式强烈推荐：能回放每一步，比纯日志更好定位）
                     if trace_enabled and artifact_dir:
@@ -1521,6 +1796,10 @@ class ActionExecutor:
                         except Exception:
                             pass
 
+                    # 诊断报告：失败时采集证据包并落库（Phase 1 · §6，只读探针）
+                    if page is not None:
+                        await self._maybe_generate_diagnosis_report(page, console_errors=diag_console_errors)
+
                 finally:
                     # 生成 trace（即使成功也保留，方便复盘）
                     if tracing_started and artifact_dir and context is not None:
@@ -1553,6 +1832,7 @@ class ActionExecutor:
                                 login_url=str(site_config.get("url") or ""),
                                 success_selector=site_config.get("auth_success_selector"),
                                 failure_selector=site_config.get("auth_failure_selector"),
+                                soft_fail_login_form=True,
                             )
                             summary = _storage_state_summary_from_file(
                                 storage_state_path,
@@ -1610,6 +1890,7 @@ class ActionExecutor:
                                 login_url=str(site_config.get("url") or ""),
                                 success_selector=site_config.get("auth_success_selector"),
                                 failure_selector=site_config.get("auth_failure_selector"),
+                                soft_fail_login_form=True,
                             )
                             if verification.get("status") == "failed":
                                 write_persistent_auth_verification(
@@ -1695,6 +1976,17 @@ class ActionExecutor:
             self.context_vars["__last_action_type__"] = action_type
             display_name = action.get("action_name") or action_type
             log(f"{indent}▶️ [{index}/{total}] 执行动作: {display_name}")
+
+            # 风险分档强制点：is_allowed 内建 saved_flow 全档放行（forbidden 除外）+
+            # AI 候选/试跑的 execute 需批准。统一调用以守住"forbidden 任何来源均拒绝"不变量。
+            tier = action_risk.resolve_risk_tier(action)
+            approved = bool(action.get("approved", False))
+            allowed, reason = action_risk.is_allowed(
+                tier, self._execution_source, approved
+            )
+            if not allowed:
+                log(f"{indent}⛔ [{index}/{total}] 拦截 {display_name}（{tier}）：{reason}")
+                raise action_risk.ActionRiskBlockedError(reason, action_type, tier)
 
             try:
                 if action_type == "group":
@@ -3543,6 +3835,10 @@ class ActionExecutor:
                 target = self._resolve_action_target(page, action, credentials)
 
                 async def click_target(candidate: str) -> None:
+                    scoped = self._shadow_scoped_locator(target, candidate, action)
+                    if scoped is not None:
+                        await scoped.click(timeout=click_timeout)
+                        return
                     position = await self._resolve_click_position(target, candidate, action)
                     if position:
                         await target.click(candidate, timeout=click_timeout, position=position)
@@ -3635,7 +3931,11 @@ class ActionExecutor:
             last_error = None
             for candidate in self._fill_selector_candidates(selector, action):
                 try:
-                    await target.fill(candidate, str(value), timeout=fill_timeout)
+                    scoped = self._shadow_scoped_locator(target, candidate, action)
+                    if scoped is not None:
+                        await scoped.fill(str(value), timeout=fill_timeout)
+                    else:
+                        await target.fill(candidate, str(value), timeout=fill_timeout)
                     if candidate != selector:
                         try:
                             getattr(self, "_log")(f"🧩 填充选择器回退成功: {candidate}")
@@ -3659,7 +3959,11 @@ class ActionExecutor:
                 last_error = None
                 for candidate in self._merge_selector_candidates(selector, self._saved_selector_candidates(action)):
                     try:
-                        await target.wait_for_selector(candidate, timeout=wait_timeout)
+                        scoped = self._shadow_scoped_locator(target, candidate, action)
+                        if scoped is not None:
+                            await scoped.wait_for(timeout=wait_timeout)
+                        else:
+                            await target.wait_for_selector(candidate, timeout=wait_timeout)
                         if candidate != selector:
                             try:
                                 getattr(self, "_log")(f"🧩 等待选择器回退成功: {candidate}")
@@ -3810,6 +4114,7 @@ class ActionExecutor:
             done_event = asyncio.Event()
             context = page.context
             self._active_page = page
+            self._active_console_errors = _attach_console_capture(page)
             self._pick_test_enabled = True
 
             # 多窗口：给每个 Page 一个稳定编号，方便提示“当前拾取来自哪个窗口”
@@ -3843,6 +4148,12 @@ class ActionExecutor:
                 frame_context = self._pick_frame_context(source)
                 if frame_context:
                     payload = {**payload, **frame_context}
+
+                image_src = payload.get("imageSrc")
+                if not image_src:
+                    image_src = await self._capture_pick_element_image(source, selector)
+                    if image_src:
+                        payload = {**payload, "imageSrc": image_src}
 
                 pick_page: Page | None = getattr(source, "page", None)
                 if pick_page is None and isinstance(source, dict):
@@ -3890,6 +4201,15 @@ class ActionExecutor:
                 ]
                 if selector and selector not in selector_candidates:
                     selector_candidates.insert(0, selector)
+
+                raw_shadow_path = payload.get("shadow_path")
+                shadow_path = [
+                    str(item).strip()
+                    for item in (raw_shadow_path if isinstance(raw_shadow_path, list) else [])
+                    if isinstance(item, str) and str(item).strip()
+                ]
+                is_native_video = bool(payload.get("is_native_video", False))
+                pick_hint = str(payload.get("pick_hint") or "").strip()
 
                 hint_actions: list[dict] = []
                 
@@ -4015,6 +4335,30 @@ class ActionExecutor:
                             extract_action["selector_candidates"] = selector_candidates
                         hint_actions.append(self._apply_frame_context(extract_action, frame_context))
 
+                # M3：原生 <video> → 追加 eval play/pause 建议（对接 Slice 1，mode=write 受风险档约束）
+                if is_native_video:
+                    video_ref = (
+                        f"(document.querySelector({json.dumps(selector)}) "
+                        f"|| document.querySelector('video'))"
+                    )
+                    hint_actions.append(self._apply_frame_context({
+                        "type": "eval",
+                        "mode": "write",
+                        "script": f"{video_ref}?.play()",
+                        "action_name": "▶️ 播放视频（eval）",
+                    }, frame_context))
+                    hint_actions.append(self._apply_frame_context({
+                        "type": "eval",
+                        "mode": "write",
+                        "script": f"{video_ref}?.pause()",
+                        "action_name": "⏸️ 暂停视频（eval）",
+                    }, frame_context))
+
+                # M3：把 shadow host 链附加到每个建议动作，执行端据此逐层进入 open shadow
+                if shadow_path:
+                    for action_hint in hint_actions:
+                        action_hint.setdefault("shadow_path", shadow_path)
+
                 # 给一些通用建议
                 print_payload = {
                     "selector": selector,
@@ -4042,6 +4386,8 @@ class ActionExecutor:
                         getattr(self, "_log")(f"🎯 已选择元素：{selector}")
                         if payload_text:
                             getattr(self, "_log")(f"   文本预览：{payload_text}")
+                    if pick_hint:
+                        getattr(self, "_log")(f"💡 {pick_hint}")
                     getattr(self, "_log")("🧩 建议动作（可直接复制）：")
                     for a in hint_actions:
                         getattr(self, "_log")("   " + json.dumps(a, ensure_ascii=False))
@@ -4059,6 +4405,9 @@ class ActionExecutor:
                         "is_drag": is_drag,
                         "is_print": is_print,
                         "is_video_control": is_video_control,
+                        "is_native_video": is_native_video,
+                        "shadow_path": shadow_path,
+                        "pick_hint": pick_hint,
                         "click_position": click_position,
                         "offset_x": offset_x if is_drag else None,
                         "offset_y": offset_y if is_drag else None,
@@ -4549,6 +4898,34 @@ class ActionExecutor:
                 return candidates[0] || null;
               };
 
+              // 组装 open shadow 的 host 链（outermost→innermost）；el 在 light DOM 时返回 []。
+              const shadowHostChain = (el) => {
+                const hosts = [];
+                let node = el && el.nodeType === 1 ? el : null;
+                for (let depth = 0; node && depth < 10; depth += 1) {
+                  let root = null;
+                  try { root = node.getRootNode ? node.getRootNode() : null; } catch (e) { root = null; }
+                  // ShadowRoot 是 DocumentFragment(nodeType 11) 且带 host
+                  if (!root || root.nodeType !== 11 || !root.host) break;
+                  hosts.unshift(root.host);
+                  node = root.host;
+                }
+                return hosts;
+              };
+
+              // shadow_path：host 链的可复原选择器数组；任一 host 无法生成稳妥选择器则视为不可靠，返回 null（触发降级提示）。
+              const buildShadowPath = (el) => {
+                const hosts = shadowHostChain(el);
+                if (!hosts.length) return [];
+                const path = [];
+                for (const host of hosts) {
+                  const sel = bestSelector(host);
+                  if (!sel) return null;
+                  path.push(sel);
+                }
+                return path;
+              };
+
               // 首次安装时确保 UI 已创建
               if (!ensureOverlay()) {
                 setTimeout(ensureOverlay, 50);
@@ -4697,6 +5074,28 @@ class ActionExecutor:
                 const selector = candidates[0] || bestSelector(pickedEl);
                 if (!selector) return false;
 
+                // M3：shadow 穿透与原生 video 识别，供执行端链式定位与建议动作使用
+                const shadowPath = buildShadowPath(pickedEl);
+                const isNativeVideo = !!videoEl;
+                let pickHint = '';
+                if (shadowPath === null) {
+                  pickHint = '目标位于深层/复杂 Shadow DOM，选择器可能不稳；建议改用「执行脚本(eval)」定位或操作。';
+                } else if (!videoEl && el) {
+                  // 撑满页面的透明遮罩层常拦截视频交互 → 提示改选 <video> / 画面坐标
+                  try {
+                    const er = el.getBoundingClientRect();
+                    const bigCover = er.width >= (window.innerWidth || 0) * 0.6 && er.height >= (window.innerHeight || 0) * 0.6;
+                    if (bigCover) {
+                      const st = getComputedStyle(el);
+                      const seeThrough = st.backgroundColor === 'rgba(0, 0, 0, 0)' || st.backgroundColor === 'transparent' || parseFloat(st.opacity || '1') < 0.1;
+                      if (seeThrough && document.querySelector('video')) {
+                        pickHint = '命中一个撑满页面的透明遮罩层，可能拦截了视频交互；建议改选 <video>，或用画面坐标 / eval 控制播放。';
+                      }
+                    }
+                  } catch (e) {}
+                }
+                const shadowPathOut = Array.isArray(shadowPath) ? shadowPath : [];
+
                 if (videoEl) {
                   const now = Date.now();
                   const pointKey = `${Math.round(e.clientX)}:${Math.round(e.clientY)}`;
@@ -4741,6 +5140,9 @@ class ActionExecutor:
                   editable,
                   imageSrc,
                   isVideoControl: isVideoControlPick,
+                  is_native_video: isNativeVideo,
+                  shadow_path: shadowPathOut,
+                  pick_hint: pickHint,
                   click_position: clickPosition,
                   ...fieldMeta
                 });
@@ -5056,6 +5458,59 @@ class ActionExecutor:
 
         elif action_type == "ai_interaction":
             await self._execute_ai_interaction(action, credentials)
+            return page
+
+        elif action_type == "eval":
+            # 执行脚本（受控）：任意 JS 默认按 execute 档治理；mode 仅影响记录语义。
+            # 全局开关默认关闭；关闭时（allow_eval=false）拒绝执行。
+            if not getattr(self, "_eval_enabled", True):
+                raise ValueError("执行脚本(eval)动作已被全局设置禁用（allow_eval=false）")
+            script = self._resolve_template(action.get("script") or "", credentials)
+            if not isinstance(script, str) or not script.strip():
+                raise ValueError("eval.script 不能为空")
+            mode = str(action.get("mode") or "write").strip().lower()
+            if mode not in ("read", "write"):
+                raise ValueError("eval.mode 仅支持 read 或 write")
+
+            target = self._resolve_action_target(page, action, credentials)
+            result = await target.evaluate(script)
+
+            save_as = (action.get("save_as") or "").strip() or None
+            if save_as:
+                self.context_vars[save_as] = result
+
+            if bool(action.get("as_result", False)):
+                label = (action.get("result_label") or "").strip() or "脚本结果"
+                extracted_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                page_url = None
+                try:
+                    page_url = getattr(page, "url", None)
+                except Exception:
+                    page_url = None
+
+                payload = {
+                    "label": label,
+                    "value": result,
+                    "extracted_at": extracted_at,
+                    "mode": f"eval:{mode}",
+                    "page_url": page_url,
+                }
+                frame_context = self._apply_frame_context({}, action)
+                if frame_context:
+                    payload.update(frame_context)
+
+                results = self.context_vars.get("__execution_results__")
+                if not isinstance(results, list):
+                    results = []
+                results.append(payload)
+                self.context_vars["__execution_results__"] = results
+                self.context_vars["__execution_result__"] = payload
+
+            try:
+                script_preview = script.strip().replace("\n", " ")[:80]
+                getattr(self, "_log")(f"🧪 执行脚本[{mode}]: {script_preview}")
+            except Exception:
+                pass
             return page
 
         elif action_type == "solve_captcha":

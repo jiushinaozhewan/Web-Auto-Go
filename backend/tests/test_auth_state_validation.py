@@ -221,6 +221,19 @@ def test_login_form_observation_marks_reuse_verification_failed():
     assert result["has_reusable_auth"] is False
 
 
+def test_soft_login_form_observation_needs_manual_verification():
+    result = executor.auth_reuse_verification_from_observation(
+        final_url="https://jianzhile.vip/login",
+        login_url="https://jianzhile.vip/console/personal",
+        has_login_form=True,
+        soft_fail_login_form=True,
+    )
+
+    assert result["status"] == "needs_manual_verification"
+    assert result["has_reusable_auth"] is False
+    assert "headless" in result["reason"]
+
+
 def test_business_page_observation_marks_reuse_verification_verified():
     result = executor.auth_reuse_verification_from_observation(
         final_url="https://example.test/dashboard",
@@ -253,6 +266,21 @@ def test_observation_marks_failure_assertion_as_failed():
         has_login_form=False,
         has_failure_signal=True,
         failure_selector_configured=True,
+    )
+
+    assert result["status"] == "failed"
+    assert result["has_reusable_auth"] is False
+    assert result["reason"] == "命中登录态失败断言。"
+
+
+def test_soft_login_form_observation_keeps_explicit_failure_assertion_failed():
+    result = executor.auth_reuse_verification_from_observation(
+        final_url="https://example.test/Login",
+        login_url="https://example.test/Login",
+        has_login_form=True,
+        has_failure_signal=True,
+        failure_selector_configured=True,
+        soft_fail_login_form=True,
     )
 
     assert result["status"] == "failed"
